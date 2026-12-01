@@ -63,7 +63,24 @@ def _collate(batch):
     return out
 
 
+def pick_device(device: Optional[str] = None) -> torch.device:
+    """None / "auto" -> cuda when there is one, otherwise cpu."""
+    if device in (None, "auto"):
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    return torch.device(device)
+
+
+def _device(model) -> torch.device:
+    """Device of the model's parameters (cpu for a module without parameters)."""
+    return next((p.device for p in model.parameters()), torch.device("cpu"))
+
+
+def _to(b, device):
+    return {k: v.to(device) if torch.is_tensor(v) else v for k, v in b.items()}
+
+
 def _step_losses(model, b, mcfg, phys: Optional[PhysicsLoss], use_physics: bool):
+    b = _to(b, _device(model))
     out = model(b["x"], b["xmask"], b["u"])
     L = data_loss(out, b, mcfg["quantiles"])
     lam = mcfg["lambdas"]
@@ -78,8 +95,10 @@ def _step_losses(model, b, mcfg, phys: Optional[PhysicsLoss], use_physics: bool)
 
 def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out_dir,
                 use_physics: Optional[bool] = None, log: Callable = print,
-                max_epochs: Optional[int] = None) -> Dict:
-    """Train one model with one seed; early stopping on the validation data loss."""
+                max_epochs: Optional[int] = None, device: Optional[str] = None) -> Dict:
+    """Train one model with one seed; early stopping on the validation data loss.
+    `device`: "cpu", "cuda", ... (default: cuda when available)."""
+    dev = pick_device(device)
     torch.manual_seed(seed)
     np.random.seed(seed)
     use_physics = (kind in ("ssm", "pinn")) if use_physics is None else use_physics
@@ -99,7 +118,7 @@ def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out
     dl = torch.utils.data.DataLoader(ds[TRAIN], batch_size=mcfg["batch_size"], shuffle=True,
                                      collate_fn=_collate, drop_last=False)
     dlv = torch.utils.data.DataLoader(ds[VAL], batch_size=mcfg["batch_size"], collate_fn=_collate)
-    model = build_model(kind, len(STATE_COLS), 2 * videos[0].u.shape[1], mcfg)   # value + flag
+    model = build_model(kind, len(STATE_COLS), 2 * videos[0].u.shape[1], mcfg).to(dev)   # value + flag
     cols = {c: i for i, c in enumerate(STATE_COLS)}
     phys = PhysicsLoss(ys.mean, ys.std, cols, mcfg["horizons_frames"], mcfg.get("kappa", 1.5),
                        mcfg.get("mass_only_when_pendant", True),
@@ -117,7 +136,7 @@ def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out
             "result file). Do not read the selected epoch as validated.")
     ckpt = out_dir / f"{kind}_seed{seed}.pt"
     log(f"[{kind}] params={n_params(model):,} train windows={len(ds[TRAIN])} "
-        f"val windows={len(ds[VAL])} physics={use_physics} pendant frames={100 * pend:.1f} % "
+        f"val windows={len(ds[VAL])} device={dev} physics={use_physics} pendant frames={100 * pend:.1f} % "
         f"targets={targets}")
     for ep in range(epochs):
         model.train()
@@ -146,13 +165,16 @@ def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out
             bad += 1
             if bad >= mcfg.get("patience", 15):
                 break
-    state = torch.load(ckpt)
+    state = torch.load(ckpt, map_location=dev)
     model.load_state_dict(state["state_dict"])
     result = {"kind": kind, "seed": seed, "best_val": best, "epochs": len(history),
               "physics": bool(use_physics), "pendant_frac": pend, "target_cols": targets,
               "val_empty": bool(val_empty),
               "checkpoint_selected_on": "train data loss" if val_empty else "val data loss",
-              "windows": {"train": len(ds[TRAIN]), "val": len(ds[VAL])},
+              "device": str(dev),
+              "windows": {"train": len(ds[TRAIN]), "val": len(ds[VAL]), "test": len(ds[2])},
+              "tables": {name: sorted({v.name for v in videos if (v.split == k).any()})
+                         for name, k in (("train", 0), ("val", 1), ("test", 2))},
               "frames": {name: int(sum((v.split == k).sum() for v in videos))
                          for name, k in (("train", 0), ("val", 1), ("test", 2), ("purged", -1))},
               "history_frames": mcfg["history"], "horizons_frames": list(mcfg["horizons_frames"]),
@@ -176,10 +198,12 @@ def evaluate_loss(model, dl, mcfg, phys, use_physics) -> Dict[str, float]:
 def predict_frames(model, ds: WindowDataset) -> Dict:
     """Per-frame predictions at supervised steps (one prediction per frame: longest history)."""
     model.eval()
+    dev = _device(model)
     keep = {}
     for i in range(len(ds)):
         b = _collate([ds[i]])
-        out = model(b["x"], b["xmask"], b["u"])
+        out = model(b["x"].to(dev), b["xmask"].to(dev), b["u"].to(dev))
+        out = {k: v.cpu() for k, v in out.items()}
         steps = torch.nonzero(b["loss_mask"][0] > 0).flatten().tolist()
         for t in steps:
             key = (int(b["video"][0]), int(b["start"][0]) + t)
@@ -187,7 +211,36 @@ def predict_frames(model, ds: WindowDataset) -> Dict:
                          for k, k2 in (("q", "fut"), ("ttt", "ttt"), ("det", "det"))}
             keep[key]["fut_mask"] = b["fut_mask"][0, t].numpy()
             keep[key]["cens"] = float(b["cens"][0, t])
+            # the measured state at the frame the forecast is made at = the "hold" forecast
+            keep[key]["now"] = (b["x"][0, t].numpy(), b["xmask"][0, t].numpy())
     return keep
+
+
+def hold_scores(med: np.ndarray, fut: np.ndarray, fm: np.ndarray, now: np.ndarray,
+                now_mask: np.ndarray, horizons: Sequence[int], groups: Optional[Dict] = None) -> Dict:
+    """Skill against the hold forecast y(t + h) = y(t), in standardised units.
+
+    med / fut / fm (N, H, D): median forecast, target, target mask (already restricted to the
+    scored columns); now / now_mask (N, D): the measured state at the forecast frame.
+    For every horizon h > 0: rmse_h, rmse_hold_h, skill_h (validation.metrics.hold_skill), over
+    the entries nrmse_h scores that also have a measured y(t).
+    `groups` {label: boolean index over N} adds the same numbers per group (per test cycle)."""
+    out, rows = {}, {g: {} for g in (groups or {})}
+    for j, h in enumerate(horizons):
+        if h <= 0:
+            continue                       # the nowcast has no hold reference (hold = target)
+        m = (fm[:, j] > 0) & (now_mask > 0)
+        hold = np.broadcast_to(now, fut[:, j].shape)
+        s = M.hold_skill(med[:, j], hold, fut[:, j], m)
+        out[f"rmse_h{h}"], out[f"rmse_hold_h{h}"], out[f"skill_h{h}"] = s["rmse"], s["rmse_hold"], s["skill"]
+        out[f"n_scored_h{h}"] = s["n"]
+        for g, i in (groups or {}).items():
+            sg = M.hold_skill(med[i, j], hold[i], fut[i, j], m[i])
+            rows[g].update({f"rmse_h{h}": sg["rmse"], f"rmse_hold_h{h}": sg["rmse_hold"],
+                            f"skill_h{h}": sg["skill"], f"n_scored_h{h}": sg["n"]})
+    if groups is not None:
+        out["groups"] = rows
+    return out
 
 
 def score(model, ds: WindowDataset, ys: Scaler, mcfg: Dict) -> Dict:
@@ -227,6 +280,28 @@ def score(model, ds: WindowDataset, ys: Scaler, mcfg: Dict) -> Dict:
         ok = i & (cens < 0.5)
         if ok.any():
             per_cycle_tte.append(np.median(np.abs(tp[ok] - tt[ok])))
+    # hold reference y(t + h) = y(t): overall, per descriptor, per test cycle and per test table
+    now = np.stack([preds[k]["now"][0] for k in keys])[:, sc]
+    now_mask = np.stack([preds[k]["now"][1] for k in keys])[:, sc]
+    vid = np.array([v for v, _ in keys])
+    cyc_of = np.array([ds.videos[v].cycle[f] for v, f in keys])
+    by_cycle = {(ds.videos[v].name, int(c)): (vid == v) & (cyc_of == c)
+                for v, c in sorted({(int(a), int(b)) for a, b in zip(vid, cyc_of)})}
+    by_table = {ds.videos[v].name: vid == v for v in sorted(set(vid.tolist()))}
+    hs = hold_scores(med[:, :, sc], fut[:, :, sc], fm[:, :, sc], now, now_mask, H, by_cycle)
+    per_cycle = hs.pop("groups")
+    res.update(hs)
+    res["per_cycle"] = [{"video": v, "cycle": c, "frames": int(i.sum()), **per_cycle[(v, c)]}
+                        for (v, c), i in by_cycle.items()]
+    per_table = hold_scores(med[:, :, sc], fut[:, :, sc], fm[:, :, sc], now, now_mask, H, by_table)["groups"]
+    res["per_table"] = [{"video": v, "frames": int(i.sum()), **per_table[v]} for v, i in by_table.items()]
+    res["skill_per_descriptor"] = {
+        SCORED[d]: {f"h{h}": M.hold_skill(med[:, j, sc[d]], now[:, d], fut[:, j, sc[d]],
+                                         (fm[:, j, sc[d]] > 0) & (now_mask[:, d] > 0))["skill"]
+                    for j, h in enumerate(H) if h > 0}
+        for d in range(len(sc)) if ds.target_mask[sc[d]] > 0}
+    res["hold_note"] = ("skill_h = 1 - rmse_h / rmse_hold_h; hold forecast y(t+h) = y(t); "
+                        "standardised units (training-set scaler), pooled over the scored columns")
     res["cycles"] = len(np.unique(cyc))
     res[f"ci_rmse_std_h{H[j30]}"] = M.bootstrap_ci(np.asarray(per_cycle_rmse))
     res["ci_transfer_time_frames"] = M.bootstrap_ci(np.asarray(per_cycle_tte), np.median)
@@ -258,8 +333,10 @@ def rollout(model, video: VideoSeries, start: int, n_steps: int, ys: Scaler, us:
     for k in range(n_steps):
         t = start + k                                              # frame being predicted
         uu = u[np.clip(np.arange(t - history, t), 0, len(u) - 1)]  # frames t-history .. t-1
-        out = model(torch.from_numpy(x[None]), torch.from_numpy(xm[None]), torch.from_numpy(uu[None]))
-        q = out["q"][0, -1, one_step_index]                        # (D, Q)
+        dev = _device(model)
+        out = model(torch.from_numpy(x[None]).to(dev), torch.from_numpy(xm[None]).to(dev),
+                    torch.from_numpy(uu[None]).to(dev))
+        q = out["q"][0, -1, one_step_index].cpu()                  # (D, Q)
         nxt = q[:, q.shape[-1] // 2].numpy() * colmask
         preds.append(np.where(tmask > 0, nxt, np.nan))
         x = np.concatenate([x[1:], nxt[None]], 0)

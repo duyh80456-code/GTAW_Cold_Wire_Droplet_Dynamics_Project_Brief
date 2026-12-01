@@ -1,0 +1,13 @@
+video,condition_id,current_A,wire_height_mm,wire_feed_mm_s,travel_speed_mm_s,wire_diameter_mm,material,notes
+pk12_A130_C0,A130,130,,,,,,from aligned.npz
+pk12_A130_C1,A130,130,,,,,,from aligned.npz
+pk12_A130_C2,A130,130,,,,,,from aligned.npz; held out by the package authors
+pk12_A180_C0,A180,180,,,,,,from aligned.npz
+pk12_A180_C1,A180,180,,,,,,from aligned.npz
+pk12_A180_C2,A180,180,,,,,,from aligned.npz; held out by the package authors
+pk12_A180_C3,A180,180,,,,,,from aligned.npz
+pk12_A230N_C1,A230N,230,,,,,,from aligned.npz; held out by the package authors
+pk12_A230N_C2,A230N,230,,,,,,from aligned.npz
+pk12_H2_C1,H2,180,,,,,,from aligned.npz
+pk12_H2_C2,H2,180,,,,,,from aligned.npz
+pk12_H2_C3,H2,180,,,,,,from aligned.npz

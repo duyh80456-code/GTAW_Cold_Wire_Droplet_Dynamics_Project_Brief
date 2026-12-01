@@ -1,0 +1,53 @@
+# Forecast-only run on the 12 mask cycles of the "final_package_droplet_dynamics" bundle
+# (aligned.npz; scripts/import_aligned_cycles.py). Separate from the No 26 flow: its own
+# conditions table and its own output folder.
+#
+# The bundle has no frame rate and no calibration. Everything here is therefore in FRAMES and
+# PIXELS: capture_fps = 1 makes "t_s" the frame index, and the frame counts below are given
+# directly (no *_s keys, so droplet/config.py: resolve_time leaves them alone).
+
+paths:
+  conditions: data/conditions_pk12.csv
+  outputs: outputs_pk12
+
+video:
+  capture_fps: 1.0          # unknown -> time is counted in frames
+  playback_fps: 1.0
+
+material: stainless_304     # not used: physics is off (tables in pixels, --no-physics)
+
+events:
+  refractory_frames: 20
+
+model:
+  history: 150                      # frames
+  horizons_frames: [0, 1, 10, 20, 40]   # nowcast, one frame, then 10 / 20 / 40 frames
+  supervised_steps: 50              # loss / scores on the last 50 frames of every window
+  window_hop: 5                     # a window starts every 5 frames
+  mass_min_horizon_frames: 10       # only read by the physics losses (off here)
+  quantiles: [0.1, 0.5, 0.9]
+  d_model: 128
+  n_layers: 4
+  d_state: 16
+  lambdas: [1.0, 0.8, 0.5]
+  kappa: 1.5
+  detach_only_when_pendant: true
+  mass_only_when_pendant: true
+  pendant_if_gap_unknown: false
+  detach_max_horizon_frames: 1
+  lr: 3.0e-4
+  weight_decay: 0.01
+  batch_size: 64
+  max_epochs: 200
+  patience: 15
+  seeds: [0, 1, 2]
+  control_inputs: [current_A, wire_height_mm, wire_feed_mm_s, travel_speed_mm_s]
+
+splits:
+  mode: contiguous
+  fractions: [0.7, 0.15, 0.15]
+  purge_frames: 40
+  # One cycle per table -> the split is by TABLE (scripts/03_train.py --protocol cycles).
+  # test = the three cycles the package authors held out; --test-stems / --val-stems override.
+  test_stems: [pk12_A130_C2, pk12_A180_C2, pk12_A230N_C1]
+  val_stems: [pk12_A180_C3]

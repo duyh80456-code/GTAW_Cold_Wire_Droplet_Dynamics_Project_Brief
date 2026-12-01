@@ -69,6 +69,34 @@ def cycle_split(cycle: np.ndarray, fractions=(0.7, 0.15, 0.15), mode: str = "con
     return out
 
 
+def complete_cycles(transfer: np.ndarray) -> int:
+    """Cycles that run from one transfer to the next inside a table."""
+    return max(int((np.asarray(transfer) > 0).sum()) - 1, 0)
+
+
+def one_cycle_per_table(tables: Dict[str, pd.DataFrame]) -> bool:
+    """Several tables and none holds more than one complete cycle: such data can only be split
+    by TABLE. Cutting inside the single cycle would put its growth in train and its detachment
+    in val / test."""
+    return len(tables) > 1 and all(complete_cycles(df["transfer"].to_numpy()) <= 1
+                                   for df in tables.values())
+
+
+def table_split(stems: Sequence[str], test: Sequence[str], val: Sequence[str] = ()) -> Dict[str, int]:
+    """{stem: TRAIN | VAL | TEST} with every table in exactly one set (whole tables only)."""
+    stems, test, val = list(stems), list(test), list(val)
+    unknown = [s for s in test + val if s not in stems]
+    if unknown:
+        raise ValueError(f"not among the descriptor tables: {unknown} (tables: {stems})")
+    both = sorted(set(test) & set(val))
+    if both or len(set(test)) != len(test) or len(set(val)) != len(val):
+        raise ValueError(f"a table can be in one set only; given twice: {both or (test, val)}")
+    out = {s: TEST if s in test else VAL if s in val else TRAIN for s in stems}
+    if TRAIN not in out.values():
+        raise ValueError("no table left for training")
+    return out
+
+
 def video_holdout(conditions: pd.DataFrame, key: Sequence[str], seed: int = 0) -> Dict[str, int]:
     """When a condition has >1 recording, hold out whole videos: one to test, one to val."""
     rng = np.random.default_rng(seed)

@@ -20,6 +20,26 @@ def nrmse(pred: np.ndarray, target: np.ndarray, mask: np.ndarray) -> Dict:
     return {"nrmse": float(np.mean(out)) if out else np.nan, "per_descriptor": out}
 
 
+def hold_skill(pred: np.ndarray, hold: np.ndarray, target: np.ndarray, mask: np.ndarray) -> Dict:
+    """Skill against the "nothing changes" reference  y(t + h) = y(t).
+
+    pred / hold / target / mask: same shape, in STANDARDISED units (training-set scaler), so the
+    descriptors can be pooled. hold = the measured y(t) of the frame the forecast is made at.
+        rmse       = sqrt(mean (pred - target)^2)      over the entries with mask > 0
+        rmse_hold  = sqrt(mean (hold - target)^2)      over the same entries
+        skill      = 1 - rmse / rmse_hold      (0 = no better than hold, 1 = perfect, < 0 = worse)
+    An entry whose y(t) is missing cannot be scored against hold; the caller leaves it out of
+    `mask` so both errors are always taken over exactly the same entries. skill is NaN when
+    there is nothing to score or the hold error is 0 (the target never moves)."""
+    m = np.asarray(mask) > 0
+    n = int(m.sum())
+    if n == 0:
+        return {"rmse": np.nan, "rmse_hold": np.nan, "skill": np.nan, "n": 0}
+    e = float(np.sqrt(np.mean((np.asarray(pred)[m] - np.asarray(target)[m]) ** 2)))
+    e0 = float(np.sqrt(np.mean((np.asarray(hold)[m] - np.asarray(target)[m]) ** 2)))
+    return {"rmse": e, "rmse_hold": e0, "skill": float(1.0 - e / e0) if e0 > 1e-12 else np.nan, "n": n}
+
+
 def transfer_time_error(pred_frames: np.ndarray, true_frames: np.ndarray, censored: np.ndarray) -> Dict:
     """`n_events` = scored frames that have a transfer after them (not censored). n_events = 0
     means there was nothing to score -- the medians are then NaN by definition, not by error."""

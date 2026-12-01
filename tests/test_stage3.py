@@ -1,4 +1,5 @@
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 
@@ -396,3 +397,148 @@ def test_empty_validation_is_flagged_in_the_result(tmp_path):
     assert r["result"]["frames"] == {"train": 350, "val": 0, "test": 150, "purged": 0}
     s = score(r["model"], r["datasets"][2], r["scalers"][0], MCFG)
     assert "n_events" in s["transfer_time"]
+
+
+# ---------------------------------------------------------------- hold reference, split by table
+
+def test_hold_skill_is_zero_for_the_hold_forecast_and_one_for_a_perfect_one():
+    from droplet.validation.metrics import hold_skill
+    rng = np.random.default_rng(0)
+    now, target = rng.normal(size=(200, 4)), rng.normal(size=(200, 4))
+    mask = rng.random((200, 4)) > 0.2
+    s = hold_skill(now, now, target, mask)                # the model returns exactly y(t)
+    assert s["skill"] == 0.0 and s["rmse"] == s["rmse_hold"] and s["n"] == int(mask.sum())
+    assert hold_skill(target, now, target, mask)["skill"] == 1.0          # perfect forecast
+    worse = hold_skill(now + 3 * (now - target), now, target, mask)
+    assert worse["skill"] < 0                             # worse than hold -> negative, reported as is
+    assert np.isnan(hold_skill(target, now, target, np.zeros_like(mask))["skill"])
+
+
+def test_hold_scores_per_horizon_and_per_cycle_use_the_scored_entries_only():
+    from droplet.stage3.train import hold_scores
+    rng = np.random.default_rng(1)
+    H = [0, 1, 10]
+    now = rng.normal(size=(60, 3))
+    fut = now[:, None, :] + rng.normal(size=(60, 3, 3))
+    fm = np.ones((60, 3, 3))
+    fm[:, :, 2] = 0                                       # third column is not a target
+    now_mask = np.ones((60, 3))
+    hold = np.repeat(now[:, None, :], 3, 1)
+    groups = {"a": np.arange(60) < 20, "b": np.arange(60) >= 20}
+    r = hold_scores(hold, fut, fm, now, now_mask, H, groups)
+    assert "skill_h0" not in r                            # the nowcast has no hold reference
+    assert r["skill_h1"] == 0.0 and r["skill_h10"] == 0.0 and r["n_scored_h10"] == 60 * 2
+    assert all(g["skill_h10"] == 0.0 for g in r["groups"].values())
+    assert r["groups"]["a"]["n_scored_h1"] == 40
+    perfect = hold_scores(fut, fut, fm, now, now_mask, H, groups)
+    assert perfect["skill_h1"] == 1.0 and perfect["groups"]["b"]["skill_h10"] == 1.0
+    garbage = fut.copy()
+    garbage[:, :, 2] = 1e6                                # errors on a non-target column do not count
+    assert hold_scores(garbage, fut, fm, now, now_mask, H)["skill_h10"] == 1.0
+
+
+def _one_cycle_table(n, seed):
+    """Like a table of scripts/import_aligned_cycles.py: one cycle, pixels, no image columns."""
+    rng = np.random.default_rng(seed)
+    t = np.arange(n)
+    area = 3000 + 60.0 * t + rng.normal(0, 30, n)
+    area[-5:] = 3000
+    df = pd.DataFrame({c: area ** 0.5 * (i + 1) + rng.normal(0, 1, n) for i, c in enumerate(STATE_COLS)})
+    df["area_mm2"] = area
+    for c in ("gap_mm", "plume", "confidence", "glare"):
+        df[c] = np.nan
+    df["transfer"] = 0
+    df.loc[[0, n - 5], "transfer"] = 1
+    df["valid"], df["cycle"], df["q_transfer_mm3"] = 1, np.cumsum(df["transfer"]) - 1, 0.0
+    return df
+
+
+def test_tables_with_one_cycle_are_split_by_table_and_never_in_two_sets():
+    from droplet.validation.splits import TEST, TRAIN, VAL, complete_cycles, one_cycle_per_table, table_split
+    tables = {f"c{i}": _one_cycle_table(200 + 10 * i, i) for i in range(6)}
+    assert all(complete_cycles(df["transfer"].to_numpy()) == 1 for df in tables.values())
+    assert one_cycle_per_table(tables)
+    split = table_split(list(tables), test=["c1", "c4"], val=["c2"])
+    assert split == {"c0": TRAIN, "c1": TEST, "c2": VAL, "c3": TRAIN, "c4": TEST, "c5": TRAIN}
+    vids = [VideoSeries.from_frames(s, df, {}, ["current_A"], np.full(len(df), split[s]), {},
+                                    pendant_from_mask=True) for s, df in tables.items()]
+    assert all(len(set(v.split.tolist())) == 1 for v in vids)        # a table is in one set only
+    assert {k: sorted(v.name for v in vids if v.split[0] == k) for k in (TRAIN, VAL, TEST)} == {
+        TRAIN: ["c0", "c3", "c5"], VAL: ["c2"], TEST: ["c1", "c4"]}
+    with pytest.raises(ValueError):
+        table_split(list(tables), test=["c1"], val=["c1"])           # one table in two sets
+    with pytest.raises(ValueError):
+        table_split(list(tables), test=["nope"])
+    with pytest.raises(ValueError):
+        table_split(list(tables), test=list(tables))                 # nothing left to train on
+    # a table with several cycles (No 26, synthetic) is not this case
+    _, syn = synthetic_grid(MAT, n_frames=900)
+    assert not one_cycle_per_table(syn) and not one_cycle_per_table({"only": tables["c0"]})
+
+
+def test_training_script_splits_one_cycle_tables_by_table():
+    import importlib.util
+    import sys
+    from droplet.config import ROOT, load_config
+    from droplet.validation.splits import TEST, TRAIN, VAL
+    sys.path.insert(0, str(ROOT / "scripts"))
+    spec = importlib.util.spec_from_file_location("train03", ROOT / "scripts" / "03_train.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    cfg = load_config(ROOT / "configs" / "package12.yaml")
+    assert cfg["model"]["history"] == 150 and cfg["model"]["horizons_frames"] == [0, 1, 10, 20, 40]
+    names = ["A130_C0", "A130_C1", "A130_C2", "A180_C0", "A180_C1", "A180_C2", "A180_C3",
+             "A230N_C1", "A230N_C2", "H2_C1", "H2_C2", "H2_C3"]
+    tables = {f"pk12_{n}": _one_cycle_table(200, i) for i, n in enumerate(names)}
+    cond = pd.DataFrame({"current_A": [130] * 3 + [180] * 4 + [230] * 2 + [180] * 3}, index=list(tables))
+    split = mod.whole_table_split(cond, tables, cfg)                  # defaults of the config
+    assert sorted(s for s, v in split.items() if v == TEST) == ["pk12_A130_C2", "pk12_A180_C2", "pk12_A230N_C1"]
+    assert [s for s, v in split.items() if v == VAL] == ["pk12_A180_C3"]
+    assert sum(v == TRAIN for v in split.values()) == 8 and set(split) == set(tables)
+    by_hand = mod.whole_table_split(cond, tables, cfg, ["pk12_H2_C1"], ["pk12_H2_C2"])
+    assert by_hand["pk12_H2_C1"] == TEST and by_hand["pk12_H2_C2"] == VAL and by_hand["pk12_A130_C2"] == TRAIN
+    with pytest.raises(SystemExit):
+        mod.whole_table_split(cond, tables, cfg, ["pk12_H2_C1"], ["pk12_H2_C1"])
+    # leave one current out: validation is a whole table of the training levels
+    lolo = mod.lolo_table_split(tables, [s for s in tables if "A180" not in s and "H2" not in s],
+                                [s for s in tables if "A180" in s or "H2" in s], cfg)
+    assert lolo["pk12_A180_C3"] == TEST and list(lolo.values()).count(VAL) == 1
+    assert all(lolo[s] != VAL for s in tables if "A180" in s or "H2" in s)
+
+
+def test_empty_columns_do_not_reach_the_scaler_the_targets_or_the_loss(tmp_path):
+    from droplet.stage3.train import fit_scalers, make_datasets
+    tables = {f"c{i}": _one_cycle_table(260, i) for i in range(4)}
+    split = {"c0": 0, "c1": 0, "c2": 1, "c3": 2}
+    vids = [VideoSeries.from_frames(s, df, {"current_A": 130.0 + 50 * (i % 2)},
+                                    ["current_A", "wire_feed_mm_s"], np.full(len(df), split[s]),
+                                    {}, pendant_from_mask=True)
+            for i, (s, df) in enumerate(tables.items())]
+    empty = ["gap_mm", "plume", "confidence", "glare"]
+    ys, us = fit_scalers(vids)
+    assert np.isfinite(ys.mean).all() and np.isfinite(ys.std).all() and (ys.std > 0).all()
+    assert np.isfinite(us.mean).all() and np.isfinite(us.std).all()
+    targets = active_target_cols(vids)
+    assert "gap_mm" not in targets and "area_mm2" in targets
+    mcfg = {**MCFG, "history": 100, "horizons_frames": [0, 1, 10, 20], "supervised_steps": 30,
+            "window_hop": 10, "max_epochs": 2}
+    ds = make_datasets(vids, ys, us, mcfg, target_cols=targets)
+    item = ds[0][0]
+    idx = [STATE_COLS.index(c) for c in empty]
+    assert float(item["xmask"][:, idx].sum()) == 0 and float(item["x"][:, idx].abs().sum()) == 0
+    assert float(item["fut_mask"][:, :, idx].sum()) == 0             # never a target
+    phys_scalars = ("vw_mm_s", "dw_mm", "rho", "sigma", "fps")       # NaN: no physics inputs here
+    assert all(torch.isfinite(v).all() for k, v in item.items()
+               if torch.is_tensor(v) and k not in phys_scalars)
+    assert float(item["u"][0, 3]) == 0.0 and float(item["u"][0, 2]) == 1.0   # wire feed masked
+    for kind in ("ssm", "lstm"):
+        r = train_model(kind, vids, mcfg, seed=0, out_dir=tmp_path, use_physics=False,
+                        log=lambda *_: None, device="cpu")
+        assert all(np.isfinite(h["train_total"]) and np.isfinite(h["val_data"]) for h in r["result"]["history"])
+        assert r["result"]["tables"] == {"train": ["c0", "c1"], "val": ["c2"], "test": ["c3"]}
+        s = score(r["model"], r["datasets"][2], r["scalers"][0], mcfg)
+        assert "gap_mm" not in s["scored_cols"]
+        for h in (1, 10, 20):
+            assert np.isfinite(s[f"nrmse_h{h}"]) and np.isfinite(s[f"skill_h{h}"])
+            assert s[f"rmse_hold_h{h}"] > 0
+        assert [c["video"] for c in s["per_table"]] == ["c3"] and "skill_h10" in s["per_cycle"][0]

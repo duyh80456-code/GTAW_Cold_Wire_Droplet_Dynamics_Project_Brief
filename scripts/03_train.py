@@ -4,6 +4,9 @@
     python scripts/03_train.py --protocol cycles --models ssm lstm pinn
     # cross-condition, leave one level of a parameter out
     python scripts/03_train.py --protocol lolo --param wire_feed_mm_s
+    # tables with ONE cycle each (configs/package12.yaml): the split is by table
+    python scripts/03_train.py --config configs/package12.yaml --protocol cycles --no-physics \
+        [--test-stems A B --val-stems C]
     # pipeline check on SYNTHETIC data (no experimental data needed)
     python scripts/03_train.py --synthetic --small --epochs 5 --seeds 0
 
@@ -22,7 +25,8 @@ from droplet.io import BASELINE_METHODS, LABEL_METHOD, load_conditions, read_des
 from droplet.materials import get_material
 from droplet.stage3.dataset import VideoSeries
 from droplet.stage3.train import save_json, score, train_model
-from droplet.validation.splits import TEST, TRAIN, cycle_split, leave_one_level_out, video_holdout
+from droplet.validation.splits import (TEST, TRAIN, VAL, cycle_split, leave_one_level_out,
+                                       one_cycle_per_table, table_split, video_holdout)
 
 SMALL = dict(d_model=32, n_layers=2, d_state=8, batch_size=16, lr=3e-3)   # network size only
 # The simulator has its own clock (60 frames/s, cycles of ~0.35 s), so the synthetic check uses
@@ -67,6 +71,50 @@ def load_synthetic(cfg, n_frames):
     cond["material"] = "steel_er70s6"
     cond["mm_per_px"] = 1.0                   # the simulator writes mm directly
     return cond, tables
+
+
+def describe_tables(split):
+    names = {TRAIN: "train", VAL: "val", TEST: "test"}
+    return "; ".join(f"{names[k]} ({sum(v == k for v in split.values())}): "
+                     f"{[s for s, v in split.items() if v == k]}" for k in (TRAIN, VAL, TEST))
+
+
+def whole_table_split(cond, tables, cfg, test_stems=None, val_stems=None):
+    """{stem: split} for the withheld-cycle protocol, or None when the tables are split inside.
+
+    Tables that each hold a single cycle are split by TABLE: test / val are --test-stems /
+    --val-stems, else splits.test_stems / splits.val_stems of the config, else one recording per
+    condition (video_holdout). Every other table trains as a whole; nothing is cut in a cycle."""
+    sp = cfg["splits"]
+    test = test_stems if test_stems is not None else sp.get("test_stems")
+    val = val_stems if val_stems is not None else sp.get("val_stems")
+    by_table = one_cycle_per_table(tables)
+    if test or val:
+        try:
+            split = table_split(list(tables), test or [], val or [])
+        except ValueError as e:
+            raise SystemExit(f"--test-stems / --val-stems: {e}")
+        if not by_table:      # tables with several cycles: only the named ones are whole tables
+            return {s: v for s, v in split.items() if v != TRAIN}
+        return split
+    if not by_table:
+        return None
+    key = [c for c in cfg["model"]["control_inputs"] if c in cond and cond[c].notna().any()]
+    split = {s: TRAIN for s in tables}
+    split.update(video_holdout(cond, key) if key else {})
+    if TEST not in split.values():
+        raise SystemExit("every table holds one cycle, so the split is by table, but no test "
+                         "table could be chosen: name them with --test-stems (and --val-stems)")
+    return split
+
+
+def lolo_table_split(tables, train, test, cfg):
+    """Leave-one-level-out on one-cycle tables: validation = whole tables of the training levels
+    (splits.val_stems that are in training, else the last training table)."""
+    val = [s for s in (cfg["splits"].get("val_stems") or []) if s in train] or sorted(train)[-1:]
+    if len(train) < 2:
+        val = []
+    return {s: TEST if s in test else VAL if s in val else TRAIN for s in tables}
 
 
 def build_videos(cond, tables, cfg, video_split=None):
@@ -127,12 +175,12 @@ def require_physics_inputs(cond, models):
           "with --no-physics (data loss only).")
 
 
-def run(kinds, vids, cfg, seeds, out_dir, tag, epochs, use_physics=None):
+def run(kinds, vids, cfg, seeds, out_dir, tag, epochs, use_physics=None, device=None, cycle_rows=None):
     rows = []
     for kind in kinds:
         for seed in seeds:
             r = train_model(kind, vids, cfg["model"], seed, out_dir / tag, max_epochs=epochs,
-                            use_physics=use_physics)
+                            use_physics=use_physics, device=device)
             m = score(r["model"], r["datasets"][TEST], r["scalers"][0], cfg["model"])
             if not m:
                 print(f"WARNING [{kind}] {tag}: the test split has no frames (too few transfer "
@@ -140,10 +188,15 @@ def run(kinds, vids, cfg, seeds, out_dir, tag, epochs, use_physics=None):
             save_json({"result": r["result"], "test": m}, out_dir / tag / f"{kind}_seed{seed}.json")
             rows.append({"tag": tag, "model": kind, "seed": seed, **{
                 k: v for k, v in m.items() if isinstance(v, (int, float))},
+                "windows_train": r["result"]["windows"]["train"],
+                "windows_val": r["result"]["windows"]["val"],
+                "windows_test": r["result"]["windows"]["test"],
                 "tte_median": m.get("transfer_time", {}).get("median_frames"),
                 "tte_n_events": m.get("transfer_time", {}).get("n_events"),
                 "val_empty": r["result"]["val_empty"]})
             print(json.dumps(rows[-1], default=float))
+            if cycle_rows is not None:
+                cycle_rows += [{"tag": tag, "model": kind, "seed": seed, **c} for c in m.get("per_cycle", [])]
     return rows
 
 
@@ -161,6 +214,9 @@ def main():
     ap.add_argument("--no-physics", action="store_true",
                     help="data loss only for every model (required while the descriptors are "
                          "uncalibrated, i.e. still in pixels)")
+    ap.add_argument("--device", default="auto", help="cpu | cuda | auto (cuda when available)")
+    ap.add_argument("--test-stems", nargs="+", help="tables held out whole for test")
+    ap.add_argument("--val-stems", nargs="+", help="tables held out whole for validation")
     args = ap.parse_args()
     physics = False if args.no_physics else None   # None -> on for ssm/pinn, off for lstm
     cfg = load_config(args.config)
@@ -175,24 +231,36 @@ def main():
     if not args.no_physics and any(m in PHYSICS_MODELS for m in args.models):
         require_physics_inputs(cond, args.models)
     out = _common.ROOT / cfg["paths"]["outputs"] / ("stage3_synthetic" if args.synthetic else "stage3")
-    rows = []
+    rows, cycle_rows = [], []
+    by_table = one_cycle_per_table(tables)
     if args.protocol == "cycles":
-        key = [c for c in cfg["model"]["control_inputs"] if c in cond]
-        vids = build_videos(cond, tables, cfg,
-                            {s: v for s, v in video_holdout(cond, key).items() if v != TRAIN})
-        rows += run(args.models, vids, cfg, seeds, out, "cycles", args.epochs, physics)
+        split = whole_table_split(cond, tables, cfg, args.test_stems, args.val_stems)
+        if split is None:       # tables with several cycles: one recording per condition held out
+            key = [c for c in cfg["model"]["control_inputs"] if c in cond]
+            split = {s: v for s, v in video_holdout(cond, key).items() if v != TRAIN}
+        elif by_table:
+            print("one cycle per table -> split by TABLE. " + describe_tables(split))
+        vids = build_videos(cond, tables, cfg, split)
+        rows += run(args.models, vids, cfg, seeds, out, "cycles", args.epochs, physics, args.device, cycle_rows)
     else:
         for p, lv, tr, te in leave_one_level_out(cond, args.param):
-            split = {**{s: TRAIN for s in tr}, **{s: TEST for s in te}}
-            vids = build_videos(cond, tables, cfg, split)
-            # validation for early stopping: cycle split inside the training videos
-            for v in vids:
-                if v.name in tr:
-                    cs = cycle_split(v.cycle, (0.85, 0.15, 0.0), "contiguous", cfg["splits"]["purge_frames"])
-                    v.split = cs
-            rows += run(args.models, vids, cfg, seeds, out, f"lolo_{p}={lv:g}", args.epochs, physics)
+            if by_table:        # validation = whole tables of the training levels
+                split = lolo_table_split(tables, tr, te, cfg)
+                print(f"lolo {p}={lv:g}, one cycle per table -> split by TABLE. " + describe_tables(split))
+                vids = build_videos(cond, tables, cfg, split)
+            else:
+                split = {**{s: TRAIN for s in tr}, **{s: TEST for s in te}}
+                vids = build_videos(cond, tables, cfg, split)
+                # validation for early stopping: cycle split inside the training videos
+                for v in vids:
+                    if v.name in tr:
+                        cs = cycle_split(v.cycle, (0.85, 0.15, 0.0), "contiguous", cfg["splits"]["purge_frames"])
+                        v.split = cs
+            rows += run(args.models, vids, cfg, seeds, out, f"lolo_{p}={lv:g}", args.epochs, physics,
+                        args.device, cycle_rows)
     df = pd.DataFrame(rows)
     df.to_csv(out / f"summary_{args.protocol}.csv", index=False)
+    pd.DataFrame(cycle_rows).to_csv(out / f"per_cycle_{args.protocol}.csv", index=False)
     num = df.select_dtypes("number").columns.drop("seed", errors="ignore")
     if len(num) == 0:
         print("no test metrics to summarise")
