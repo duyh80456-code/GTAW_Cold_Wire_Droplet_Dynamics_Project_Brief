@@ -3,7 +3,8 @@
     python scripts/export_detection_video.py VIDEO --ckpt checkpoints/unet.pt \
         [--labels data/labels/droplet_labels_auto_v8_all.json] [--device cuda]
 
-Writes outputs/detection/<stem>_detect.mp4 and <stem>_detect.json.
+Writes outputs/detection/<stem>_detect.mp4, <stem>_detect.json and <stem>_detect.csv (one row per
+frame: IoU and mask area). Without --labels there is no IoU: the video is then the check.
 
 Every frame shows the wire-tip ROI twice (enlarged): the raw image on the left, and on the right
 the same image with
@@ -133,11 +134,21 @@ def main():
         raise SystemExit(f"no frames read from {args.video}")
     writer.release()
 
+    area = np.array([r["pred_area_px"] for r in rows], float)
+    with open(out.with_suffix(".csv"), "w") as f:
+        f.write("frame,t_s,role,label_kind,iou,pred_area_px\n")
+        for r in rows:
+            f.write(f"{r['frame']},{r['frame'] / fps_real:.6f},{r['role']},{r['label_kind']},"
+                    f"{'' if r['iou'] is None else round(r['iou'], 4)},{r['pred_area_px']}\n")
     report = {"video": s, "checkpoint": str(args.ckpt), "frames": len(rows),
               "labels_file": args.labels, "iou_by_role": summarise(rows),
               "iou_manual_masks_only": summarise(
                   [{**r, "role": r["role"] + "/manual"} for r in rows if r["label_kind"] == "manual"]),
               "frames_without_detection": int(sum(r["pred_area_px"] == 0 for r in rows)),
+              "pred_area_px": {k: float(f(area)) for k, f in (("min", np.min), ("median", np.median),
+                                                              ("max", np.max))},
+              # frame-to-frame jumps of the mask area: a rough sign of unstable detection
+              "area_jump_over_30pct_frames": int((np.abs(np.diff(area)) > 0.3 * np.maximum(area[:-1], 1)).sum()),
               "worst_frames": [{"frame": r["frame"], "role": r["role"], "iou": round(r["iou"], 3)}
                                for r in sorted((r for r in rows if r["iou"] is not None),
                                                key=lambda r: r["iou"])[:20]],
