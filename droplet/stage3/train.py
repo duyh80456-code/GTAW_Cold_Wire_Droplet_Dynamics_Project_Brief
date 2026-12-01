@@ -11,9 +11,10 @@ import torch
 
 from ..validation import metrics as M
 from ..validation.splits import TRAIN, VAL
-from .dataset import (STATE_COLS, TARGET_COLS, Scaler, VideoSeries, WindowDataset,
-                      active_target_cols, control_features, target_mask)
-from .losses import PhysicsLoss, data_loss
+from .dataset import (STATE_COLS, TARGET_COLS, CycleDataset, Scaler, VideoSeries, WindowDataset,
+                      active_target_cols, control_features, model_inputs, pad_collate, target_mask)
+from .features import model_horizons, options, shape_cols, smooth_shift, target_weights
+from .losses import PhysicsLoss, data_loss, pinball
 from .model import build_model, n_params
 
 # descriptors scored by nRMSE = the ones trained on (continuous physical state)
@@ -48,10 +49,47 @@ def fit_scalers(videos: Sequence[VideoSeries]):
     return ys, us
 
 
+def forecast_targets(videos, mcfg) -> List[str]:
+    """Target columns: model.targets (or the measured TARGET_COLS), plus the shape
+    coefficients (auxiliary targets) when model.shape_latent = K > 0."""
+    o = options(mcfg)
+    t = active_target_cols(videos, o["targets"])
+    if o["targets"] and len(t) < len(o["targets"]):
+        raise ValueError(f"model.targets {o['targets']}: not measured / not in the table: "
+                         f"{sorted(set(o['targets']) - set(t))}")
+    k = o["shape_latent"]
+    if k:
+        miss = [c for c in shape_cols(k) if c not in videos[0].cols]
+        if miss:
+            raise ValueError(f"model.shape_latent = {k} but the series have no columns {miss} "
+                             "(scripts/run_ablation.py adds them from the SDF PCA)")
+        t = t + shape_cols(k)
+    return t
+
+
+def dataset_options(videos, mcfg, target_cols):
+    """(opts, weights, input_cols) for the datasets; (None, None, None) = the plain forecast."""
+    o = options(mcfg)
+    if all(o[k] == v for k, v in (("target_mode", "absolute"), ("smooth_frames", 1),
+                                  ("shape_latent", 0), ("forecast_mode", "direct"),
+                                  ("sequence_mode", "window"))) and not o["targets"]:
+        return None, None, None
+    w = target_weights(videos[0].cols, target_cols, o["shape_latent"], o["shape_weight"])
+    inp = list(target_cols) if o["forecast_mode"] == "rollout" else None
+    return o, w, inp
+
+
 def make_datasets(videos, ys, us, mcfg, splits=(0, 1, 2), target_cols=None):
+    opts, w, inp = dataset_options(videos, mcfg, target_cols if target_cols is not None
+                                   else active_target_cols(videos))
+    if opts is not None and opts["sequence_mode"] == "cycle":
+        return {s: CycleDataset(videos, s, ys, us, model_horizons(mcfg), w, opts,
+                                opts["min_loss_step"], inp) for s in splits}
     kw = dict(history=mcfg["history"], horizons=mcfg["horizons_frames"],
               supervised_steps=mcfg["supervised_steps"], hop=mcfg["window_hop"],
               target_cols=target_cols)
+    if opts is not None:
+        kw.update(opts=opts, weights=w, input_cols=inp)
     return {s: WindowDataset(videos, s, ys, us, **kw) for s in splits}
 
 
@@ -79,11 +117,54 @@ def _to(b, device):
     return {k: v.to(device) if torch.is_tensor(v) else v for k, v in b.items()}
 
 
-def _step_losses(model, b, mcfg, phys: Optional[PhysicsLoss], use_physics: bool):
+def unroll_loss(model, b, out, mcfg, weights: torch.Tensor) -> torch.Tensor:
+    """forecast_mode rollout: from every `unroll_every`-th frame t (>= min_loss_step) run the
+    model `unroll_steps` frames on its own median (x_hat(t+1) = x(t) + median delta, fed back
+    through step()) and apply the quantile loss to every fed-back step:
+    quantiles of x(t+k+1) = x_hat(t+k) + delta quantiles, against the measured x(t+k+1).
+    The recurrent state at t comes from the teacher-forced pass (`out` with states)."""
+    o = options(mcfg)
+    lm = b["loss_mask"]
+    B, L = lm.shape
+    K, dev = o["unroll_steps"], lm.device
+    ts = torch.arange(o["min_loss_step"], max(L - K, 0), o["unroll_every"], device=dev)
+    if K < 2 or len(ts) == 0:
+        return lm.new_zeros(())
+    bb = torch.arange(B, device=dev).repeat_interleave(len(ts))
+    tt = ts.repeat(B)
+    ok = torch.stack([lm[bb, tt + k] for k in range(K + 1)], 1).min(1).values > 0
+    bb, tt = bb[ok], tt[ok]
+    if len(bb) == 0:
+        return lm.new_zeros(())
+    mid = out["q"].shape[-1] // 2
+    col = (weights > 0).float()
+    caches = model.caches_at(out["states"], bb, tt)
+    cur = b["x"][bb, tt] + out["q"][bb, tt, 0, :, mid] * col          # x_hat(t+1)
+    xm = col.expand_as(cur)
+    losses = []
+    for k in range(1, K):
+        step_out, caches = model.step(cur, xm, b["u"][bb, tt + k], caches)
+        q = step_out["q"][:, 0, 0]                                      # (M, D, Q) delta quantiles
+        tgt = b["x"][bb, tt + k + 1]
+        m = b["xmask"][bb, tt + k + 1] * weights * lm[bb, tt + k + 1][:, None]
+        losses.append(pinball(cur.unsqueeze(-1) + q, tgt, m, mcfg["quantiles"]))
+        cur = cur + q[..., mid] * col
+    return torch.stack(losses).mean()
+
+
+def _step_losses(model, b, mcfg, phys: Optional[PhysicsLoss], use_physics: bool,
+                 weights: Optional[torch.Tensor] = None):
     b = _to(b, _device(model))
-    out = model(b["x"], b["xmask"], b["u"])
+    rollout_mode = weights is not None and options(mcfg)["forecast_mode"] == "rollout"
+    if rollout_mode:
+        out = model(b["x"], b["xmask"], b["u"], return_states=True)
+    else:
+        out = model(b["x"], b["xmask"], b["u"])
     L = data_loss(out, b, mcfg["quantiles"])
     lam = mcfg["lambdas"]
+    if rollout_mode:
+        L["unroll"] = unroll_loss(model, b, out, mcfg, weights.to(b["x"].device))
+        L["data"] = L["data"] + L["unroll"]
     total = lam[0] * L["data"]
     if use_physics and phys is not None:
         L["mass"] = phys.mass(out, b)
@@ -95,10 +176,19 @@ def _step_losses(model, b, mcfg, phys: Optional[PhysicsLoss], use_physics: bool)
 
 def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out_dir,
                 use_physics: Optional[bool] = None, log: Callable = print,
-                max_epochs: Optional[int] = None, device: Optional[str] = None) -> Dict:
+                max_epochs: Optional[int] = None, device: Optional[str] = None,
+                scalers: Optional[tuple] = None) -> Dict:
     """Train one model with one seed; early stopping on the validation data loss.
-    `device`: "cpu", "cuda", ... (default: cuda when available)."""
+    `device`: "cpu", "cuda", ... (default: cuda when available).
+    `scalers` (y_scaler, u_scaler): prepared once on the training split (scripts/run_ablation.py);
+    default: fitted here on the training frames.
+    The model options of features.py (all off by default) are read from `mcfg`."""
     dev = pick_device(device)
+    opts = options(mcfg)
+    if opts["forecast_mode"] == "rollout" and kind != "ssm":
+        raise ValueError("forecast_mode rollout needs the recurrent step() of the SSM (kind 'ssm')")
+    if opts["sequence_mode"] == "cycle" and kind == "pinn":
+        raise ValueError("sequence_mode cycle is not implemented for the PINN reference")
     torch.manual_seed(seed)
     np.random.seed(seed)
     use_physics = (kind in ("ssm", "pinn")) if use_physics is None else use_physics
@@ -108,23 +198,30 @@ def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out
     if use_physics and pend == 0.0:
         log(f"[{kind}] WARNING: physics is on but no frame is marked pendant (segmenter table "
             "without `pool_line`: the gap is unknown) -> L_mass and L_detach are masked out everywhere")
-    targets = active_target_cols(videos)
+    targets = forecast_targets(videos, mcfg)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    ys, us = fit_scalers(videos)
+    ys, us = scalers if scalers is not None else fit_scalers(videos)
     ds = make_datasets(videos, ys, us, mcfg, target_cols=targets)
     if len(ds[TRAIN]) == 0:
         raise RuntimeError("no training windows (videos shorter than the history window?)")
-    dl = torch.utils.data.DataLoader(ds[TRAIN], batch_size=mcfg["batch_size"], shuffle=True,
-                                     collate_fn=_collate, drop_last=False)
-    dlv = torch.utils.data.DataLoader(ds[VAL], batch_size=mcfg["batch_size"], collate_fn=_collate)
-    model = build_model(kind, len(STATE_COLS), 2 * videos[0].u.shape[1], mcfg).to(dev)   # value + flag
-    cols = {c: i for i, c in enumerate(STATE_COLS)}
+    dsopts, wts, _ = dataset_options(videos, mcfg, targets)
+    wts_t = torch.as_tensor(wts) if wts is not None else None
+    if opts["sequence_mode"] == "cycle":
+        bs, coll = opts["cycle_batch_size"], pad_collate
+    else:
+        bs, coll = mcfg["batch_size"], _collate
+    dl = torch.utils.data.DataLoader(ds[TRAIN], batch_size=bs, shuffle=True,
+                                     collate_fn=coll, drop_last=False)
+    dlv = torch.utils.data.DataLoader(ds[VAL], batch_size=bs, collate_fn=coll)
+    n_cols = len(videos[0].cols)
+    model = build_model(kind, n_cols, 2 * videos[0].u.shape[1], mcfg).to(dev)   # value + flag
+    cols = {c: i for i, c in enumerate(videos[0].cols)}
     phys = PhysicsLoss(ys.mean, ys.std, cols, mcfg["horizons_frames"], mcfg.get("kappa", 1.5),
                        mcfg.get("mass_only_when_pendant", True),
                        mcfg.get("detach_only_when_pendant", True),
                        mcfg.get("mass_min_horizon_frames", 30),
-                       mcfg.get("detach_max_horizon_frames", 1))
+                       mcfg.get("detach_max_horizon_frames", 1)) if use_physics else None
     opt = torch.optim.AdamW(model.parameters(), lr=mcfg["lr"], weight_decay=mcfg.get("weight_decay", 0.01))
     epochs = max_epochs or mcfg["max_epochs"]
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs)
@@ -142,7 +239,7 @@ def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out
         model.train()
         t0, agg = time.time(), {}
         for b in dl:
-            _, L = _step_losses(model, b, mcfg, phys, use_physics)
+            _, L = _step_losses(model, b, mcfg, phys, use_physics, wts_t)
             opt.zero_grad()
             L["total"].backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -150,7 +247,7 @@ def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out
             for k, v in L.items():
                 agg[k] = agg.get(k, 0.0) + float(v) / len(dl)
         sched.step()
-        val = evaluate_loss(model, dlv, mcfg, phys, use_physics) if len(ds[VAL]) else {"data": np.nan}
+        val = evaluate_loss(model, dlv, mcfg, phys, use_physics, wts_t) if len(ds[VAL]) else {"data": np.nan}
         history.append({"epoch": ep, **{f"train_{k}": v for k, v in agg.items()},
                         **{f"val_{k}": v for k, v in val.items()}})
         log(f"[{kind}] ep {ep:3d} train {agg['total']:.4f} (data {agg['data']:.4f}"
@@ -160,7 +257,8 @@ def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out
         if score < best - 1e-5:
             best, bad = score, 0
             torch.save({"kind": kind, "state_dict": model.state_dict(), "mcfg": mcfg,
-                        "y_scaler": ys.state_dict(), "u_scaler": us.state_dict()}, ckpt)
+                        "y_scaler": ys.state_dict(), "u_scaler": us.state_dict(),
+                        "cols": list(videos[0].cols), "target_cols": targets}, ckpt)
         else:
             bad += 1
             if bad >= mcfg.get("patience", 15):
@@ -178,16 +276,19 @@ def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out
               "frames": {name: int(sum((v.split == k).sum() for v in videos))
                          for name, k in (("train", 0), ("val", 1), ("test", 2), ("purged", -1))},
               "history_frames": mcfg["history"], "horizons_frames": list(mcfg["horizons_frames"]),
+              "options": {k: v for k, v in opts.items()
+                          if isinstance(v, (int, float, str, bool, list, tuple, type(None)))},
+              "params": n_params(model),
               "checkpoint": str(ckpt), "history": history}
     return {"model": model, "scalers": (ys, us), "datasets": ds, "result": result}
 
 
 @torch.no_grad()
-def evaluate_loss(model, dl, mcfg, phys, use_physics) -> Dict[str, float]:
+def evaluate_loss(model, dl, mcfg, phys, use_physics, weights=None) -> Dict[str, float]:
     model.eval()
     agg, n = {}, 0
     for b in dl:
-        _, L = _step_losses(model, b, mcfg, phys, use_physics)
+        _, L = _step_losses(model, b, mcfg, phys, use_physics, weights)
         for k, v in L.items():
             agg[k] = agg.get(k, 0.0) + float(v)
         n += 1
@@ -342,6 +443,140 @@ def rollout(model, video: VideoSeries, start: int, n_steps: int, ys: Scaler, us:
         x = np.concatenate([x[1:], nxt[None]], 0)
         xm = np.concatenate([xm[1:], colmask[None]], 0)
     return ys.inverse(np.stack(preds))
+
+
+def _inverse_cols(ys: Scaler, z: np.ndarray, cols_idx) -> np.ndarray:
+    """Standardised values (..., len(cols_idx)) -> physical units of those columns."""
+    return z * ys.std[cols_idx] + ys.mean[cols_idx]
+
+
+@torch.no_grad()
+def forecast_origins(model, v: VideoSeries, ys: Scaler, us: Scaler, mcfg: Dict,
+                     horizons: Sequence[int], cols: Sequence[str], history: Optional[int] = None,
+                     chunk: int = 128) -> np.ndarray:
+    """Forecast made at EVERY frame t of one series with the frames 0 .. t only.
+
+    Returns (n, len(horizons), len(cols), Q) in physical units: the quantiles of y(t + h) for
+    the columns `cols`; NaN where t + h is past the end or the forecast cannot be made.
+      sequence_mode window: the model sees the last `history` frames (fewer at the start)
+      sequence_mode cycle, direct: step() from frame 0 (recurrent, every frame once)
+      forecast_mode rollout: step() from frame 0; from every t the model runs on its own median
+        (no quantiles: Q entries 0 and -1 are NaN). With causal k-frame inputs the fed-back value
+        x_hat(t + h + s), s = (k - 1) // 2, is the forecast of y(t + h) (a causal k-mean at
+        t + s equals the centred k-mean at t)."""
+    o = options(mcfg)
+    model.eval()
+    dev = _device(model)
+    n = len(v.y)
+    ci = [v.cols.index(c) for c in cols]
+    t_cols = forecast_targets([v], mcfg) if o["targets"] or o["shape_latent"] else None
+    inp = list(t_cols) if (o["forecast_mode"] == "rollout" and t_cols) else None
+    xz = model_inputs(v, ys, o, inp)
+    x = torch.from_numpy(np.nan_to_num(xz).astype(np.float32)).to(dev)
+    xm = torch.from_numpy(np.isfinite(xz).astype(np.float32)).to(dev)
+    u = torch.from_numpy(control_features(v.u, us)).to(dev)
+    Q = len(mcfg["quantiles"])
+    out = np.full((n, len(horizons), len(cols), Q), np.nan)
+    mh = model_horizons(mcfg)
+    delta = o["target_mode"] == "delta"
+
+    if o["forecast_mode"] == "rollout":
+        s = smooth_shift(mcfg)
+        steps = max(horizons) + s
+        med = _rollout_medians(model, x, xm, u, steps, t_cols, v.cols)     # (n, steps, D) z
+        for j, h in enumerate(horizons):
+            k = h + s                                                     # x_hat(t + k)
+            if k < 1:
+                continue
+            ok = np.arange(n) + h < n
+            z = med[:, k - 1][:, ci]
+            out[ok, j, :, Q // 2] = _inverse_cols(ys, z[ok], ci)
+        return out
+
+    if o["sequence_mode"] == "cycle":
+        caches = model.init_cache(1, dev)
+        qs = []
+        for t in range(n):
+            st, caches = model.step(x[t][None], xm[t][None], u[t][None], caches)
+            qs.append(st["q"][0, 0].cpu().numpy())
+        qz = np.stack(qs)                                               # (n, H, D, Q)
+    else:
+        L = history or mcfg["history"]
+        qz = np.full((n, len(mh), len(v.cols), Q), np.nan, np.float32)
+        first = min(n, L)
+        qz[:first] = model(x[None, :first], xm[None, :first], u[None, :first])["q"][0].cpu().numpy()
+        ends = np.arange(L, n)                                          # windows [t-L+1, t]
+        for i in range(0, len(ends), chunk):
+            e = ends[i:i + chunk]
+            idx = torch.as_tensor(e[:, None] - L + 1 + np.arange(L)[None, :], device=dev)
+            qz[e] = model(x[idx], xm[idx], u[idx])["q"][:, -1].cpu().numpy()
+    for j, h in enumerate(horizons):
+        if h not in mh:
+            raise ValueError(f"horizon {h} is not a head of the model ({mh})")
+        z = qz[:, mh.index(h)][:, ci]                                   # (n, C, Q)
+        if delta:
+            z = z + xz[:, ci][..., None]                                # NaN where x(t) is missing
+        ok = np.arange(n) + h < n
+        out[ok, j] = _inverse_cols(ys, z[ok], np.asarray(ci)[:, None])
+    return out
+
+
+@torch.no_grad()
+def _rollout_medians(model, x, xm, u, steps: int, in_cols, cols) -> np.ndarray:
+    """(n, steps, D) standardised: x_hat(t + 1 .. t + steps) from every origin t, the model run
+    on its own median. The recurrent state at t is the one of step() from frame 0."""
+    n, dev = x.shape[0], x.device
+    col = torch.as_tensor([1.0 if c in in_cols else 0.0 for c in cols], device=dev)
+    caches = model.init_cache(1, dev)
+    hist, meds = [], []
+    for t in range(n):
+        st, caches = model.step(x[t][None], xm[t][None], u[t][None], caches)
+        meds.append(st["q"][0, 0, 0, :, st["q"].shape[-1] // 2])
+        hist.append([(h.clone(), i.clone()) for h, i in caches])
+    cache = [(torch.cat([hist[t][l][0] for t in range(n)]), torch.cat([hist[t][l][1] for t in range(n)]))
+             for l in range(len(caches))]
+    cur = x + torch.stack(meds) * col                                    # x_hat(t + 1)
+    res = [cur]
+    for k in range(1, steps):
+        uu = u[torch.clamp(torch.arange(n, device=dev) + k, max=n - 1)]
+        st, cache = model.step(cur, col.expand_as(cur), uu, cache)
+        cur = cur + st["q"][:, 0, 0, :, st["q"].shape[-1] // 2] * col
+        res.append(cur)
+    return torch.stack(res, 1).cpu().numpy()
+
+
+@torch.no_grad()
+def free_rollout(model, v: VideoSeries, ys: Scaler, us: Scaler, mcfg: Dict, origin: int,
+                 cols: Sequence[str]) -> np.ndarray:
+    """rollout models: forecast of frames origin+1 .. n-1 from frame `origin` (frames 0 .. origin
+    seen), the model run on its own median to the end of the cycle. (n, len(cols)) physical units,
+    NaN up to `origin`."""
+    o = options(mcfg)
+    model.eval()
+    dev = _device(model)
+    n, s = len(v.y), smooth_shift(mcfg)
+    t_cols = forecast_targets([v], mcfg)
+    xz = model_inputs(v, ys, o, t_cols)
+    x = torch.from_numpy(np.nan_to_num(xz).astype(np.float32)).to(dev)
+    xm = torch.from_numpy(np.isfinite(xz).astype(np.float32)).to(dev)
+    u = torch.from_numpy(control_features(v.u, us)).to(dev)
+    col = torch.as_tensor([1.0 if c in t_cols else 0.0 for c in v.cols], device=dev)
+    caches = model.init_cache(1, dev)
+    for t in range(origin + 1):
+        st, caches = model.step(x[t][None], xm[t][None], u[t][None], caches)
+    mid = st["q"].shape[-1] // 2
+    cur = x[origin][None] + st["q"][:, 0, 0, :, mid] * col
+    traj = [cur]
+    for k in range(1, n - 1 - origin + s):
+        st, caches = model.step(cur, col[None], u[min(origin + k, n - 1)][None], caches)
+        cur = cur + st["q"][:, 0, 0, :, mid] * col
+        traj.append(cur)
+    z = torch.cat(traj).cpu().numpy()                                     # x_hat(origin+1 ..)
+    ci = [v.cols.index(c) for c in cols]
+    out = np.full((n, len(cols)), np.nan)
+    f = np.arange(origin + 1, n)                                          # frame f <- x_hat(f + s)
+    out[f] = _inverse_cols(ys, z[f - origin - 1 + s][:, ci], ci)
+    return out
 
 
 def save_json(obj, path):

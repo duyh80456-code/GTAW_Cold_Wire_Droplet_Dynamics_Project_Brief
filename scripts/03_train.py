@@ -117,7 +117,20 @@ def lolo_table_split(tables, train, test, cfg):
     return {s: TEST if s in test else VAL if s in val else TRAIN for s in tables}
 
 
-def build_videos(cond, tables, cfg, video_split=None):
+def ablation_splits(cond, tables, cfg, lolo_param=None):
+    """Whole-table splits of the ablation (one cycle per table): {name: {stem: split}}.
+        cycles                       the withheld cycles of splits.test_stems / val_stems
+        lolo_<param>=<level>         leave one level of `lolo_param` out (lolo_table_split)"""
+    out = {"cycles": whole_table_split(cond, tables, cfg)}
+    if out["cycles"] is None:
+        raise SystemExit("the ablation needs tables of one cycle each (split by table)")
+    if lolo_param:
+        for p, lv, tr, te in leave_one_level_out(cond, [lolo_param]):
+            out[f"lolo_{p}={lv:g}"] = lolo_table_split(tables, tr, te, cfg)
+    return out
+
+
+def build_videos(cond, tables, cfg, video_split=None, quiet=False):
     mcfg, sp = cfg["model"], cfg["splits"]
     vids = []
     for s, df in tables.items():
@@ -137,10 +150,11 @@ def build_videos(cond, tables, cfg, video_split=None):
             pendant_from_mask=c.get("method") == LABEL_METHOD))
         v = vids[-1]
         ctrl = {k: (None if np.isnan(x) else x) for k, x in zip(mcfg["control_inputs"], v.u[0])}
-        print(f"{s}: {len(df)} frames = {len(df) / capture_fps(cfg):.3f} s, "
-              f"{int(v.transfer.sum())} transfers, pendant {100 * v.pendant.mean():.1f} %, "
-              f"split train/val/test/purged = {[int((v.split == k).sum()) for k in (0, 1, 2, -1)]}, "
-              f"controls (None = masked) {ctrl}")
+        if not quiet:
+            print(f"{s}: {len(df)} frames = {len(df) / capture_fps(cfg):.3f} s, "
+                  f"{int(v.transfer.sum())} transfers, pendant {100 * v.pendant.mean():.1f} %, "
+                  f"split train/val/test/purged = {[int((v.split == k).sum()) for k in (0, 1, 2, -1)]}, "
+                  f"controls (None = masked) {ctrl}")
     return vids
 
 

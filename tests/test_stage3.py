@@ -542,3 +542,228 @@ def test_empty_columns_do_not_reach_the_scaler_the_targets_or_the_loss(tmp_path)
             assert np.isfinite(s[f"nrmse_h{h}"]) and np.isfinite(s[f"skill_h{h}"])
             assert s[f"rmse_hold_h{h}"] > 0
         assert [c["video"] for c in s["per_table"]] == ["c3"] and "skill_h10" in s["per_cycle"][0]
+
+
+# ------------------------------------------------------------- ablation options (features.py)
+def _ablation_module():
+    import importlib
+    import sys
+    from droplet.config import ROOT
+    if str(ROOT / "scripts") not in sys.path:
+        sys.path.insert(0, str(ROOT / "scripts"))
+    return importlib.import_module("run_ablation")
+
+
+def _one_cycle_videos(lengths, split, k_shape=0, seed=0):
+    from droplet.stage3.features import shape_cols
+    rng = np.random.default_rng(seed)
+    vids = []
+    for i, n in enumerate(lengths):
+        s = f"c{i}"
+        v = VideoSeries.from_frames(s, _one_cycle_table(n, i), {"current_A": 130.0 + 50 * (i % 3)},
+                                    ["current_A", "wire_feed_mm_s"], np.full(n, split[s]), {},
+                                    pendant_from_mask=True)
+        if k_shape:
+            pcs = np.cumsum(rng.normal(0, 0.1, (n, k_shape)), 0)
+            v = v.with_columns(shape_cols(k_shape), pcs)
+        vids.append(v)
+    return vids
+
+
+class _ConstModel(torch.nn.Module):
+    """Stub: every quantile of every horizon is `value` (standardised)."""
+
+    def __init__(self, H, D, value=0.0):
+        super().__init__()
+        self.H, self.D, self.value = H, D, value
+        self.p = torch.nn.Parameter(torch.zeros(1))
+
+    def forward(self, x, xmask, u):
+        B, L, _ = x.shape
+        return {"q": torch.full((B, L, self.H, self.D, 3), self.value) + 0 * self.p}
+
+
+def test_delta_target_converts_back_to_the_original_value():
+    from droplet.stage3.dataset import series_arrays, target_mask
+    from droplet.stage3.train import forecast_origins
+    v = _one_cycle_videos([160], {"c0": 0})[0]
+    ys, us = Scaler().fit([v.y]), Scaler().fit([v.u])
+    H, tm = [0, 1, 10], target_mask(None, v.cols)
+    for k in (1, 5):
+        ab = series_arrays(v, ys, us, H, tm, {"target_mode": "absolute", "smooth_frames": k})
+        de = series_arrays(v, ys, us, H, tm, {"target_mode": "delta", "smooth_frames": k})
+        m = de["fut_mask"] > 0
+        assert m.sum() > 0 and np.array_equal(m, ab["fut_mask"] > 0)
+        back = de["fut"] + de["x"][:, None, :]                       # delta + y(t)
+        assert np.allclose(back[m], ab["fut"][m], atol=1e-5)
+    # at inference the delta is added to y(t) and the scaler undone: a zero delta = y(t)
+    mcfg = {**MCFG, "history": 50, "horizons_frames": [0, 1, 10], "target_mode": "delta"}
+    a = v.cols.index("area_mm2")
+    out = forecast_origins(_ConstModel(3, len(v.cols)), v, ys, us, mcfg, [1, 10], ["area_mm2"])
+    for j, h in enumerate([1, 10]):
+        t = np.arange(len(v.y) - h)
+        assert np.allclose(out[t, j, 0, 1], v.y[t, a], rtol=1e-6)
+        assert np.isnan(out[len(v.y) - h:, j]).all()                 # nothing past the end
+    absolute = forecast_origins(_ConstModel(3, len(v.cols)), v, ys, us,
+                                {**mcfg, "target_mode": "absolute"}, [1], ["area_mm2"])
+    assert np.allclose(absolute[:-1, 0, 0, 1], ys.mean[a])
+
+
+def test_input_smoothing_never_uses_future_frames():
+    from droplet.stage3.dataset import model_inputs
+    from droplet.stage3.features import causal_smooth, centered_smooth
+    rng = np.random.default_rng(0)
+    y = rng.normal(size=(60, 4))
+    a = causal_smooth(y, 5)
+    assert np.allclose(a[10], y[6:11].mean(0)) and np.allclose(a[0], y[0])
+    for t in (0, 3, 20, 59):
+        y2 = y.copy()
+        y2[t + 1:] = 1e6                                             # change every future frame
+        assert np.allclose(causal_smooth(y2, 5)[: t + 1], a[: t + 1])
+    assert not np.allclose(centered_smooth(y, 5)[10], a[10])         # the target does look ahead
+    assert np.allclose(centered_smooth(y, 5)[10], a[12])             # = causal mean 2 frames later
+    v = _one_cycle_videos([120], {"c0": 0})[0]
+    ys = Scaler().fit([v.y])
+    x = model_inputs(v, ys, {"smooth_frames": 5})
+    v.y[80:, :] = v.y[80:, :] * 3 + 100
+    assert np.allclose(model_inputs(v, ys, {"smooth_frames": 5})[:80], x[:80], equal_nan=True)
+    tr = v.cols.index("transfer")
+    assert np.array_equal(np.isnan(x[:, tr]), np.isnan(ys.transform(v.y)[:, tr]))   # flag not smoothed
+
+
+def test_pca_scaler_and_ridge_never_see_the_test_cycles():
+    from droplet.stage3.baselines import RidgeBank
+    from droplet.stage3.features import shape_pcs_from_sdf
+    from droplet.stage3.train import fit_scalers
+    split = {"c0": 0, "c1": 0, "c2": 0, "c3": 1, "c4": 2}
+    lengths = [240, 260, 250, 230, 245]
+    rng = np.random.default_rng(1)
+    sdf = {f"c{i}": rng.normal(size=(n, 30)).astype(np.float32) for i, n in enumerate(lengths)}
+    train = [s for s, v in split.items() if v == 0]
+    pcs, pca = shape_pcs_from_sdf(sdf, train, 4)
+    sdf2 = {**sdf, "c4": sdf["c4"] * 5 + 3}                          # change the test cycle
+    pcs2, pca2 = shape_pcs_from_sdf(sdf2, train, 4)
+    assert np.allclose(pca["components"], pca2["components"]) and np.allclose(pca["mean"], pca2["mean"])
+    assert all(np.allclose(pcs[s], pcs2[s]) for s in train + ["c3"])
+
+    def fitted(scale_test):
+        vids = _one_cycle_videos(lengths, split, k_shape=3)
+        vids[4].y = vids[4].y * scale_test + 50 * (scale_test != 1)
+        ys, us = fit_scalers(vids)
+        bank = RidgeBank(20, [1, 10], ["area_mm2", "xc_mm"], ["area_mm2", "xc_mm", "shape_pc1"],
+                         {"smooth_frames": 5}).fit(vids, ys)
+        return ys, bank
+
+    ys1, b1 = fitted(1.0)
+    ys2, b2 = fitted(7.0)
+    assert np.allclose(ys1.mean, ys2.mean) and np.allclose(ys1.std, ys2.std)
+    for key, (w, b) in b1.coef.items():
+        assert np.allclose(w, b2.coef[key][0]) and np.isclose(b, b2.coef[key][1])
+    assert b1.info == b2.info                                        # same penalties, same row counts
+
+
+def test_oscillating_states_step_matches_forward():
+    torch.manual_seed(0)
+    mcfg = dict(horizons_frames=[0, 1], quantiles=[0.1, 0.5, 0.9], d_model=32, n_layers=2,
+                osc_states=True)
+    m = build_model("ssm", 12, 4, mcfg).eval()
+    for blk in m.blocks:
+        torch.nn.init.normal_(blk.mixer.u_dt.weight, std=0.5)
+        mix = blk.mixer
+        dt0 = torch.nn.functional.softplus(mix.dt_proj.bias)
+        period = 2 * np.pi / (dt0[:, None] * torch.exp(mix.omega_log)).detach()
+        assert period.min() > 19.99 and period.max() < 100.01          # initial periods 20 .. 100
+    x, xm, u = torch.randn(2, 40, 12), torch.ones(2, 40, 12), torch.randn(2, 40, 4)
+    with torch.no_grad():
+        full = m(x, xm, u)["q"]
+        caches, steps = m.init_cache(2), []
+        for t in range(40):
+            o, caches = m.step(x[:, t], xm[:, t], u[:, t], caches)
+            steps.append(o["q"])
+        assert torch.allclose(torch.cat(steps, 1), full, atol=1e-4)
+        # caches rebuilt from the forward states at frame t continue exactly like step()
+        st = m(x[:, :25], xm[:, :25], u[:, :25], return_states=True)
+        assert torch.allclose(st["q"], full[:, :25], atol=1e-4)
+        c = m.caches_at(st["states"], torch.tensor([0, 1]), torch.tensor([24, 24]))
+        o, _ = m.step(x[:, 25], xm[:, 25], u[:, 25], c)
+        assert torch.allclose(o["q"][:, 0], full[:, 25], atol=1e-4)
+    m2 = build_model("ssm", 12, 4, {**mcfg, "osc_states": False}).eval()
+    with torch.no_grad():
+        st = m2(x, xm, u, return_states=True)
+        c = m2.caches_at(st["states"], torch.tensor([0, 1]), torch.tensor([9, 30]))
+        o, _ = m2.step(x[[0, 1], [10, 31]], xm[:, 0], u[[0, 1], [10, 31]], c)
+        assert torch.allclose(o["q"][:, 0], st["q"][[0, 1], [10, 31]], atol=1e-4)
+
+
+# reference: commit 6fda58b (before the options existed), CPU, same data / seed / epochs
+REFERENCE_6FDA58B = {"ssm": {"best_val": 1.5670357942581177, "nrmse_h30": 1.0777262338796954,
+                             "skill_h30": 0.20905088293738205},
+                     "lstm": {"best_val": 1.4385386109352112, "nrmse_h30": 1.0234745442651993,
+                              "skill_h30": 0.25159820594869997}}
+OFF = dict(target_mode="absolute", targets=None, smooth_frames=1, dropout=0.0,
+           sequence_mode="window", shape_latent=0, forecast_mode="direct", osc_states=False)
+
+
+@pytest.mark.parametrize("kind", ["ssm", "lstm"])
+def test_every_option_off_reproduces_the_previous_run(synthetic_videos, tmp_path, kind):
+    torch.set_num_threads(1)
+    _, vids = synthetic_videos
+    vids = vids[:3]
+    res = {}
+    for tag, extra in (("none", {}), ("off", OFF)):
+        r = train_model(kind, vids, {**MCFG, "max_epochs": 2, **extra}, seed=0,
+                        out_dir=tmp_path / tag, use_physics=False, log=lambda *a: None, device="cpu")
+        s = score(r["model"], r["datasets"][2], r["scalers"][0], MCFG)
+        res[tag] = {"best_val": r["result"]["best_val"], "nrmse_h30": s["nrmse_h30"],
+                    "skill_h30": s["skill_h30"]}
+    assert res["none"] == res["off"]                                 # keys at "off" = keys absent
+    for k, ref in REFERENCE_6FDA58B[kind].items():                   # = the code before the options
+        assert res["none"][k] == pytest.approx(ref, rel=1e-3), (k, res["none"][k], ref)
+
+
+@pytest.mark.parametrize("step", ["V0", "V1", "V2", "V3", "V4", "V5"])
+def test_every_ablation_step_trains_and_forecasts(tmp_path, step):
+    from droplet.config import ROOT, load_config
+    from droplet.stage3.features import options
+    from droplet.stage3.train import fit_scalers, forecast_origins, free_rollout
+    ra = _ablation_module()
+    cfg = load_config(ROOT / "configs" / "package12.yaml")
+    mcfg = {**ra.step_cfg(cfg, step), "max_epochs": 1, "batch_size": 8}
+    o = options(mcfg)
+    split = {"c0": 0, "c1": 0, "c2": 1, "c3": 2}
+    vids = _one_cycle_videos([230, 250, 220, 240], split, k_shape=o["shape_latent"])
+    scalers = fit_scalers(vids)
+    Q, H = cfg["ablation"]["quantities"], cfg["ablation"]["horizons"]
+    for kind in cfg["ablation"]["steps"][step]["models"]:
+        r = train_model(kind, vids, mcfg, 0, tmp_path / kind, use_physics=False,
+                        log=lambda *a: None, device="cpu", scalers=scalers)
+        assert all(np.isfinite(h["train_total"]) for h in r["result"]["history"])
+        f = forecast_origins(r["model"], vids[3], *scalers, mcfg, H, Q)
+        assert f.shape == (240, len(H), len(Q), 3)
+        assert np.isfinite(f[149:200, :, :, 1]).all()                 # every origin with 150 frames
+        assert np.isfinite(f[19:149, 0, :, 1]).all()                  # ... and the short histories
+        if o["forecast_mode"] == "rollout":
+            tr = free_rollout(r["model"], vids[3], *scalers, mcfg, 149, Q)
+            assert np.isnan(tr[:150]).all() and np.isfinite(tr[150:]).all()
+        else:
+            assert (f[149:200, :, :, 0] <= f[149:200, :, :, 2] + 1e-9).all()
+
+
+def test_ablation_plan_and_metrics():
+    from droplet.config import ROOT, load_config
+    ra = _ablation_module()
+    cfg = load_config(ROOT / "configs" / "package12.yaml")
+    jobs = ra.job_list(cfg, "cycles")
+    assert len(jobs) == 3 * (2 + 2 + 4)                              # ssm V0..V5, lstm V0, V1; 3 seeds
+    assert {(j["step"], j["model"]) for j in jobs if j["model"] == "lstm"} == {("V0", "lstm"), ("V1", "lstm")}
+    assert ra.matching_ridge(cfg, "V0") == "ridge_raw" and ra.matching_ridge(cfg, "V2") == "ridge_smooth"
+    assert ra.matching_ridge(cfg, "V5") == "ridge_smooth_pca"
+    rng = np.random.default_rng(0)
+    y, hold = rng.normal(size=200), rng.normal(size=200)
+    nan = np.full(200, np.nan)
+    perfect = ra._metrics(y, y, y - 1, y + 1, hold)
+    assert perfect["r2"] == 1.0 and perfect["skill"] == 1.0 and perfect["coverage80"] == 1.0
+    same = ra._metrics(y, hold, nan, nan, hold)
+    assert same["skill"] == 0.0 and np.isnan(same["coverage80"])
+    mean = ra._metrics(y, np.full(200, y.mean()), nan, nan, hold)
+    assert abs(mean["r2"]) < 1e-12

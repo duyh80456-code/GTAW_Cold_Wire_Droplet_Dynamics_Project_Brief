@@ -20,6 +20,7 @@ import pandas as pd
 import torch
 
 from ..stage1.descriptors import DESCRIPTORS
+from .features import causal_smooth, centered_smooth
 
 STATE_COLS = list(DESCRIPTORS)
 # Forecast targets = the continuous physical state. The remaining columns (transfer flag, plume,
@@ -34,16 +35,19 @@ TARGET_MASK = np.array([c in TARGET_COLS for c in STATE_COLS], np.float32)
 MASK_DERIVED = TARGET_COLS + ["plume", "confidence"]
 
 
-def active_target_cols(videos) -> List[str]:
-    """TARGET_COLS that are measured at all: a column that is NaN on every frame of every video
-    (gap_mm without a pool line) is not a forecast target and is not scored."""
+def active_target_cols(videos, candidates: Optional[Sequence[str]] = None) -> List[str]:
+    """TARGET_COLS (or `candidates`) that are measured at all: a column that is NaN on every
+    frame of every video (gap_mm without a pool line) is not a forecast target and is not scored."""
     y = np.concatenate([v.y for v in videos], 0)
-    return [c for c in TARGET_COLS if np.isfinite(y[:, STATE_COLS.index(c)]).any()]
+    cols = videos[0].cols
+    cand = TARGET_COLS if candidates is None else candidates
+    return [c for c in cand if c in cols and np.isfinite(y[:, cols.index(c)]).any()]
 
 
-def target_mask(cols: Optional[Sequence[str]] = None) -> np.ndarray:
+def target_mask(cols: Optional[Sequence[str]] = None,
+                all_cols: Optional[Sequence[str]] = None) -> np.ndarray:
     cols = TARGET_COLS if cols is None else cols
-    return np.array([c in cols for c in STATE_COLS], np.float32)
+    return np.array([c in cols for c in (STATE_COLS if all_cols is None else all_cols)], np.float32)
 
 
 def control_features(u: np.ndarray, u_scaler: "Scaler") -> np.ndarray:
@@ -67,6 +71,17 @@ class VideoSeries:
     cycle: np.ndarray             # (N,) int
     # vw_mm_s, dw_mm, rho, sigma, fps, mm_per_px (NaN = table is in pixels -> no physics)
     phys: Dict[str, float] = field(default_factory=dict)
+    # names of the columns of y: the 12 descriptors, then optional extra columns (shape PCs)
+    cols: List[str] = field(default_factory=lambda: list(STATE_COLS))
+
+    def with_columns(self, names: Sequence[str], values: np.ndarray) -> "VideoSeries":
+        """A copy with extra columns appended to y (e.g. the shape PCA coefficients)."""
+        values = np.asarray(values, float).reshape(len(self.y), -1)
+        if values.shape[1] != len(names):
+            raise ValueError(f"{len(names)} names for {values.shape[1]} columns")
+        return VideoSeries(self.name, np.concatenate([self.y, values], 1), self.u, self.transfer,
+                           self.q_transfer, self.pendant, self.split, self.cycle, dict(self.phys),
+                           list(self.cols) + list(names))
 
     @classmethod
     def from_frames(cls, name: str, df: pd.DataFrame, controls: Dict[str, float],
@@ -174,16 +189,88 @@ def time_to_next(flags: np.ndarray):
     return ttt, cens
 
 
+def model_inputs(v: VideoSeries, ys: Scaler, opts: Optional[Dict] = None,
+                 input_cols: Optional[Sequence[str]] = None) -> np.ndarray:
+    """Standardised model input of every frame (NaN = missing): the raw descriptors, or their
+    CAUSAL k-frame mean (options smooth_frames = k). `input_cols` (rollout models): every other
+    column is dropped (NaN)."""
+    k = (opts or {}).get("smooth_frames", 1) or 1
+    skip = [v.cols.index("transfer")] if "transfer" in v.cols else []
+    xin = causal_smooth(v.y, k, skip) if k > 1 else v.y
+    xz = ys.transform(xin)
+    if input_cols is not None:
+        xz = np.where(np.array([c in input_cols for c in v.cols])[None], xz, np.nan)
+    return xz
+
+
+def target_series(v: VideoSeries, ys: Scaler, opts: Optional[Dict] = None) -> np.ndarray:
+    """Standardised target series: raw, or the SYMMETRIC k-frame mean (smooth_frames = k)."""
+    k = (opts or {}).get("smooth_frames", 1) or 1
+    skip = [v.cols.index("transfer")] if "transfer" in v.cols else []
+    return ys.transform(centered_smooth(v.y, k, skip) if k > 1 else v.y)
+
+
+def series_arrays(v: VideoSeries, ys: Scaler, us: Scaler, H: Sequence[int], tmask: np.ndarray,
+                  opts: Optional[Dict] = None, input_cols: Optional[Sequence[str]] = None
+                  ) -> Dict[str, np.ndarray]:
+    """Every per-frame array a training sample is cut from.
+
+    Default options: x = standardised y, fut[t, j] = x[t + h_j] -- the plain window forecast.
+    target_mode delta: fut[t, j] = target[t + h_j] - x[t] (needs a measured x[t]).
+    forecast_mode rollout: the target series IS the input series (one-frame-ahead delta of the
+    model input, so the median can be fed back)."""
+    opts = opts or {}
+    n, D = v.y.shape
+    xz = model_inputs(v, ys, opts, input_cols)
+    if opts.get("forecast_mode", "direct") == "rollout":
+        tz = xz
+    elif (opts.get("smooth_frames", 1) or 1) > 1:
+        tz = target_series(v, ys, opts)
+    else:
+        tz = xz
+    fut = np.full((n, len(H), D), np.nan)
+    for j, h in enumerate(H):
+        fut[: n - h, j] = tz[h:]
+    if opts.get("target_mode", "absolute") == "delta":
+        fut = fut - xz[:, None, :]
+    ttt, cens = time_to_next(v.transfer)
+    return {
+        "x": np.nan_to_num(xz).astype(np.float32),
+        "xmask": np.isfinite(xz).astype(np.float32),
+        "u": control_features(v.u, us),
+        "fut": np.nan_to_num(fut).astype(np.float32),
+        "fut_mask": np.isfinite(fut).astype(np.float32) * tmask,
+        "ttt": np.log1p(ttt).astype(np.float32),
+        "cens": cens.astype(np.float32),
+        "det": np.stack([_future_any(v.transfer, h) for h in H], 1).astype(np.float32),
+        "Qh": np.stack([_future_sum(v.q_transfer, h) for h in H], 1).astype(np.float32),
+        "pend_h": np.stack([_all_true_ahead(v.pendant, h) for h in H], 1).astype(np.float32),
+        "pendant": v.pendant.astype(np.float32),
+        "split": v.split,
+    }
+
+
+ITEM_KEYS = ("x", "xmask", "u", "fut", "fut_mask", "ttt", "cens", "det", "Qh", "pend_h", "pendant")
+PHYS_KEYS = ("vw_mm_s", "dw_mm", "rho", "sigma", "fps")
+
+
 class WindowDataset(torch.utils.data.Dataset):
     def __init__(self, videos: List[VideoSeries], split: int, y_scaler: Scaler,
                  u_scaler: Scaler, history: int, horizons: Sequence[int],
-                 supervised_steps: int, hop: int, target_cols: Optional[Sequence[str]] = None):
+                 supervised_steps: int, hop: int, target_cols: Optional[Sequence[str]] = None,
+                 opts: Optional[Dict] = None, weights: Optional[np.ndarray] = None,
+                 input_cols: Optional[Sequence[str]] = None):
         """All lengths in frames. `hop` = distance between the starts of two windows.
-        `target_cols` (default TARGET_COLS): the descriptors that are forecast targets."""
+        `target_cols` (default TARGET_COLS): the descriptors that are forecast targets.
+        `opts` (features.options), `weights` (per-column loss weight, replaces the 0/1 target
+        mask) and `input_cols` are the optional transforms; None = the plain forecast."""
         self.L, self.H = history, list(horizons)
-        self.target_mask = target_mask(target_cols)
+        cols = videos[0].cols
+        self.target_mask = (np.asarray(weights, np.float32) if weights is not None
+                            else target_mask(target_cols, cols))
         self.sup = supervised_steps
         self.ys, self.us = y_scaler, u_scaler
+        self.opts, self.input_cols = opts, input_cols
         self.videos = videos
         self.pre = [self._precompute(v) for v in videos]
         self.index = []
@@ -196,27 +283,8 @@ class WindowDataset(torch.utils.data.Dataset):
         self.split = split
 
     def _precompute(self, v: VideoSeries) -> Dict[str, np.ndarray]:
-        n, D = v.y.shape
-        H = self.H
-        yz = self.ys.transform(v.y)
-        fut = np.full((n, len(H), D), np.nan)
-        for j, h in enumerate(H):
-            fut[: n - h, j] = yz[h:]
-        ttt, cens = time_to_next(v.transfer)
-        return {
-            "x": np.nan_to_num(yz).astype(np.float32),
-            "xmask": np.isfinite(yz).astype(np.float32),
-            "u": control_features(v.u, self.us),
-            "fut": np.nan_to_num(fut).astype(np.float32),
-            "fut_mask": np.isfinite(fut).astype(np.float32) * self.target_mask,
-            "ttt": np.log1p(ttt).astype(np.float32),
-            "cens": cens.astype(np.float32),
-            "det": np.stack([_future_any(v.transfer, h) for h in H], 1).astype(np.float32),
-            "Qh": np.stack([_future_sum(v.q_transfer, h) for h in H], 1).astype(np.float32),
-            "pend_h": np.stack([_all_true_ahead(v.pendant, h) for h in H], 1).astype(np.float32),
-            "pendant": v.pendant.astype(np.float32),
-            "split": v.split,
-        }
+        return series_arrays(v, self.ys, self.us, self.H, self.target_mask, self.opts,
+                             self.input_cols)
 
     def __len__(self):
         return len(self.index)
@@ -228,11 +296,58 @@ class WindowDataset(torch.utils.data.Dataset):
         loss_mask = np.zeros(self.L, np.float32)
         loss_mask[-self.sup:] = 1.0
         loss_mask *= (p["split"][sl] == self.split)
-        item = {k: torch.from_numpy(np.ascontiguousarray(p[k][sl]))
-                for k in ("x", "xmask", "u", "fut", "fut_mask", "ttt", "cens",
-                          "det", "Qh", "pend_h", "pendant")}
+        item = {k: torch.from_numpy(np.ascontiguousarray(p[k][sl])) for k in ITEM_KEYS}
         item["loss_mask"] = torch.from_numpy(loss_mask)
-        for k in ("vw_mm_s", "dw_mm", "rho", "sigma", "fps"):
+        for k in PHYS_KEYS:
             item[k] = torch.tensor(float(v.phys.get(k, np.nan)), dtype=torch.float32)
         item["video"], item["start"] = vi, s
         return item
+
+
+class CycleDataset(torch.utils.data.Dataset):
+    """sequence_mode cycle: one sample = one whole table (one cycle) from frame 0 to its end.
+
+    The loss is applied on every frame t >= `min_step` whose split label is the dataset's split.
+    Samples of different lengths are padded by `pad_collate` (padded steps: loss_mask = 0); the
+    models are causal, so the padding after the end never reaches a real step."""
+
+    def __init__(self, videos: List[VideoSeries], split: int, y_scaler: Scaler, u_scaler: Scaler,
+                 horizons: Sequence[int], weights: np.ndarray, opts: Dict, min_step: int = 20,
+                 input_cols: Optional[Sequence[str]] = None):
+        self.H, self.target_mask = list(horizons), np.asarray(weights, np.float32)
+        self.videos, self.split, self.min_step = videos, split, min_step
+        self.pre = [series_arrays(v, y_scaler, u_scaler, self.H, self.target_mask, opts, input_cols)
+                    for v in videos]
+        self.index = [vi for vi, v in enumerate(videos)
+                      if np.any(v.split[min_step:] == split)]
+
+    def __len__(self):
+        return len(self.index)
+
+    def __getitem__(self, i):
+        vi = self.index[i]
+        p, v = self.pre[vi], self.videos[vi]
+        n = len(v.y)
+        loss_mask = ((np.arange(n) >= self.min_step) & (p["split"] == self.split)).astype(np.float32)
+        item = {k: torch.from_numpy(np.ascontiguousarray(p[k])) for k in ITEM_KEYS}
+        item["loss_mask"] = torch.from_numpy(loss_mask)
+        for k in PHYS_KEYS:
+            item[k] = torch.tensor(float(v.phys.get(k, np.nan)), dtype=torch.float32)
+        item["video"], item["start"], item["length"] = vi, 0, n
+        return item
+
+
+def pad_collate(batch):
+    """Stack samples of different lengths: zero padding at the end (loss_mask 0 there)."""
+    L = max(int(b["x"].shape[0]) for b in batch)
+    out = {}
+    for k in batch[0]:
+        v = [b[k] for b in batch]
+        if torch.is_tensor(v[0]) and v[0].dim() >= 1:
+            pad = lambda t: torch.cat([t, t.new_zeros((L - t.shape[0],) + tuple(t.shape[1:]))], 0)
+            out[k] = torch.stack([pad(t) for t in v])
+        elif torch.is_tensor(v[0]):
+            out[k] = torch.stack(v)
+        else:
+            out[k] = torch.tensor(v)
+    return out

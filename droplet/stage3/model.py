@@ -16,6 +16,7 @@ All models return per-step outputs with shapes
 """
 from __future__ import annotations
 
+import math
 from typing import Dict, Sequence
 
 import torch
@@ -26,6 +27,7 @@ from ..thirdparty import add as _add_third_party
 
 _add_third_party("mamba.py")
 from mambapy.mamba import MambaBlock, MambaConfig, RMSNorm  # noqa: E402  (third-party)
+from mambapy.pscan import pscan  # noqa: E402  (third-party)
 
 
 # ----------------------------------------------------------------------------------- heads
@@ -52,21 +54,52 @@ class Heads(nn.Module):
 
 # -------------------------------------------------------------------- control-conditioned SSM
 class ControlMambaBlock(MambaBlock):
-    """mambapy MambaBlock whose step size Delta also depends on the control input u."""
+    """mambapy MambaBlock whose step size Delta also depends on the control input u.
 
-    def __init__(self, config: MambaConfig, d_u: int):
+    osc = True (model.osc_states): complex state matrix A = -exp(A_log) + i omega, complex state
+    h, output y = Re(h C) + D x. A state with Delta omega != 0 rotates while it decays, so a
+    block can hold an oscillation of the droplet. omega is initialised so that, with the initial
+    step size Delta_0 of the channel, the periods 2 pi / (Delta_0 omega) are spread
+    log-uniformly over `periods` frames. The complex scan is sequential (selective_scan_seq);
+    the complex numbers are carried as (real, imaginary) pairs."""
+
+    def __init__(self, config: MambaConfig, d_u: int, osc: bool = False,
+                 periods=(20.0, 100.0)):
         super().__init__(config)
         self.u_dt = nn.Linear(d_u, config.d_inner, bias=False)
         nn.init.zeros_(self.u_dt.weight)  # start from the unconditioned Mamba initialisation
+        self.osc = bool(osc)
+        if self.osc:
+            with torch.no_grad():
+                dt0 = F.softplus(self.dt_proj.bias.float())                       # (ED,)
+                P = torch.logspace(math.log10(periods[0]), math.log10(periods[1]), config.d_state)
+                omega = 2 * math.pi / (dt0[:, None] * P[None, :])                 # (ED, N)
+            self.omega_log = nn.Parameter(torch.log(omega))
+            self.omega_log._no_weight_decay = True
 
-    def forward(self, x, u):
+    def forward(self, x, u, return_states: bool = False):
         _, L, _ = x.shape
         xz = self.in_proj(x)
         x, z = xz.chunk(2, dim=-1)
+        x_pre = x
         x = self.conv1d(x.transpose(1, 2))[:, :, :L].transpose(1, 2)
         x = F.silu(x)
+        if return_states or self.osc:
+            y, hs = self.ssm_states(x, self.u_dt(u))
+            out = self.out_proj(y * F.silu(z))
+            return (out, (hs, x_pre)) if return_states else out
         y = self.ssm(x, z, self.u_dt(u))
         return self.out_proj(y * F.silu(z))
+
+    def _delta_BC(self, x, u_dt):
+        deltaBC = self.x_proj(x)
+        delta, B, C = torch.split(
+            deltaBC, [self.config.dt_rank, self.config.d_state, self.config.d_state], dim=-1)
+        delta, B, C = self._apply_layernorms(delta, B, C)
+        delta = self.dt_proj(delta)
+        if u_dt is not None:
+            delta = delta + u_dt                                        # control -> step size
+        return F.softplus(delta), B, C
 
     def ssm(self, x, z, u_dt=None):
         A = -torch.exp(self.A_log.float())
@@ -83,6 +116,39 @@ class ControlMambaBlock(MambaBlock):
         if self.config.pscan:
             return self.selective_scan(x, delta, A, B, C, D)
         return self.selective_scan_seq(x, delta, A, B, C, D)
+
+    def ssm_states(self, x, u_dt=None):
+        """Selective scan that also returns the state of every step:
+        hs (B, L, ED, N) -- or (B, L, ED, N, 2) = (real, imaginary) with osc."""
+        delta, B, C = self._delta_BC(x, u_dt)
+        D = self.D.float()
+        A = -torch.exp(self.A_log.float())
+        BX = delta.unsqueeze(-1) * B.unsqueeze(2) * x.unsqueeze(-1)     # (B, L, ED, N)
+        if not self.osc:
+            dA = torch.exp(delta.unsqueeze(-1) * A)
+            if self.config.pscan:
+                hs = pscan(dA, BX)
+            else:
+                h, hl = torch.zeros_like(BX[:, 0]), []
+                for t in range(x.shape[1]):
+                    h = dA[:, t] * h + BX[:, t]
+                    hl.append(h)
+                hs = torch.stack(hl, 1)
+            y = (hs @ C.unsqueeze(-1)).squeeze(3) + D * x
+            return y, hs
+        # complex A: sequential scan on (real, imaginary) pairs
+        mag = torch.exp(delta.unsqueeze(-1) * A)                        # |exp(Delta A)|
+        ang = delta.unsqueeze(-1) * torch.exp(self.omega_log.float())   # Delta omega
+        ar, ai = mag * torch.cos(ang), mag * torch.sin(ang)
+        hr, hi = torch.zeros_like(BX[:, 0]), torch.zeros_like(BX[:, 0])
+        hrs, his = [], []
+        for t in range(x.shape[1]):
+            hr, hi = ar[:, t] * hr - ai[:, t] * hi + BX[:, t], ar[:, t] * hi + ai[:, t] * hr
+            hrs.append(hr)
+            his.append(hi)
+        hr, hi = torch.stack(hrs, 1), torch.stack(his, 1)
+        y = (hr @ C.unsqueeze(-1)).squeeze(3) + D * x                   # Re(h C), C real
+        return y, torch.stack([hr, hi], -1)
 
     # ---- recurrent O(1)-per-frame inference (mirrors mambapy MambaBlock.step / ssm_step) ----
     def step(self, x, u, cache):
@@ -105,8 +171,18 @@ class ControlMambaBlock(MambaBlock):
         if u_dt is not None:
             delta = delta + u_dt
         delta = F.softplus(delta)
-        dA = torch.exp(delta.unsqueeze(-1) * A)
         BX = delta.unsqueeze(-1) * B.unsqueeze(1) * x.unsqueeze(-1)
+        if self.osc:
+            if h is None:
+                h = torch.zeros(x.size(0), self.config.d_inner, self.config.d_state, 2, device=x.device)
+            mag = torch.exp(delta.unsqueeze(-1) * A)
+            ang = delta.unsqueeze(-1) * torch.exp(self.omega_log.float())
+            ar, ai = mag * torch.cos(ang), mag * torch.sin(ang)
+            hr = ar * h[..., 0] - ai * h[..., 1] + BX
+            hi = ar * h[..., 1] + ai * h[..., 0]
+            y = (hr @ C.unsqueeze(-1)).squeeze(2) + D * x
+            return y, torch.stack([hr, hi], -1)
+        dA = torch.exp(delta.unsqueeze(-1) * A)
         if h is None:
             h = torch.zeros(x.size(0), self.config.d_inner, self.config.d_state, device=x.device)
         h = dA * h + BX
@@ -115,12 +191,15 @@ class ControlMambaBlock(MambaBlock):
 
 
 class ControlResidualBlock(nn.Module):
-    def __init__(self, config: MambaConfig, d_u: int):
+    def __init__(self, config: MambaConfig, d_u: int, osc: bool = False, periods=(20.0, 100.0)):
         super().__init__()
-        self.mixer = ControlMambaBlock(config, d_u)
+        self.mixer = ControlMambaBlock(config, d_u, osc, periods)
         self.norm = RMSNorm(config.d_model, config.rms_norm_eps, config.mup)
 
-    def forward(self, x, u):
+    def forward(self, x, u, return_states: bool = False):
+        if return_states:
+            out, st = self.mixer(self.norm(x), u, return_states=True)
+            return x + out, st
         return x + self.mixer(self.norm(x), u)
 
     def step(self, x, u, cache):
@@ -130,23 +209,54 @@ class ControlResidualBlock(nn.Module):
 
 class PhysicsSSM(nn.Module):
     def __init__(self, n_desc: int, n_ctrl: int, horizons, quantiles, d_model: int = 128,
-                 n_layers: int = 4, d_state: int = 16, use_cuda: bool = False):
+                 n_layers: int = 4, d_state: int = 16, use_cuda: bool = False,
+                 dropout: float = 0.0, osc: bool = False, osc_periods=(20.0, 100.0)):
         super().__init__()
         cfg = MambaConfig(d_model=d_model, n_layers=n_layers, d_state=d_state, use_cuda=False)
         self.inp = nn.Linear(2 * n_desc + n_ctrl, d_model)
-        self.blocks = nn.ModuleList([ControlResidualBlock(cfg, n_ctrl) for _ in range(n_layers)])
+        self.blocks = nn.ModuleList([ControlResidualBlock(cfg, n_ctrl, osc, osc_periods)
+                                     for _ in range(n_layers)])
         self.norm = RMSNorm(d_model)
         self.heads = Heads(d_model, n_desc, horizons, quantiles)
+        # model.dropout: after every block (no module at all when 0 -> unchanged default model)
+        self.drop = nn.Dropout(dropout) if dropout > 0 else None
 
-    def forward(self, x, xmask, u):
+    def _after_block(self, h):
+        return self.drop(h) if self.drop is not None else h
+
+    def forward(self, x, xmask, u, return_states: bool = False):
         h = self.inp(torch.cat([x, xmask, u], -1))
+        states = []
         for blk in self.blocks:
-            h = blk(h, u)
-        return self.heads(self.norm(h))
+            if return_states:
+                h, st = blk(h, u, return_states=True)
+                states.append(st)
+            else:
+                h = blk(h, u)
+            h = self._after_block(h)
+        out = self.heads(self.norm(h))
+        if return_states:
+            out["states"] = states
+        return out
 
-    def init_cache(self, batch: int):
+    def init_cache(self, batch: int, device=None):
         cfg = self.blocks[0].mixer.config
-        return [(None, torch.zeros(batch, cfg.d_inner, cfg.d_conv - 1)) for _ in self.blocks]
+        return [(None, torch.zeros(batch, cfg.d_inner, cfg.d_conv - 1, device=device))
+                for _ in self.blocks]
+
+    def caches_at(self, states, b_idx, t_idx):
+        """Recurrent caches after frame t_idx[i] of sequence b_idx[i], from the states of a
+        forward(..., return_states=True) pass -- the same caches step() would hold there."""
+        cfg = self.blocks[0].mixer.config
+        k = cfg.d_conv - 1
+        out = []
+        for hs, x_pre in states:
+            h = hs[b_idx, t_idx]
+            pad = F.pad(x_pre, (0, 0, k - 1, 0))                        # frames < 0 are zero
+            idx = t_idx[:, None] + torch.arange(k, device=t_idx.device)[None, :]   # (M, k)
+            inputs = pad[b_idx[:, None], idx]                            # (M, k, ED)
+            out.append((h, inputs.transpose(1, 2)))
+        return out
 
     def step(self, x_t, xmask_t, u_t, caches):
         """One frame: x_t, xmask_t (B, D), u_t (B, U) -> outputs with L = 1, new caches.
@@ -155,6 +265,7 @@ class PhysicsSSM(nn.Module):
         new = []
         for blk, c in zip(self.blocks, caches):
             h, c = blk.step(h, u_t, c)
+            h = self._after_block(h)
             new.append(c)
         return self.heads(self.norm(h)[:, None]), new
 
@@ -163,15 +274,19 @@ class PhysicsSSM(nn.Module):
 class LSTMModel(nn.Module):
     """LSTM reference (Liang et al. [2]) with the same inputs, heads and losses."""
 
-    def __init__(self, n_desc, n_ctrl, horizons, quantiles, d_model: int = 128, n_layers: int = 2):
+    def __init__(self, n_desc, n_ctrl, horizons, quantiles, d_model: int = 128, n_layers: int = 2,
+                 dropout: float = 0.0):
         super().__init__()
         self.inp = nn.Linear(2 * n_desc + n_ctrl, d_model)
-        self.rnn = nn.LSTM(d_model, d_model, num_layers=n_layers, batch_first=True)
+        # model.dropout: between the LSTM layers and after the last one (none when 0)
+        self.rnn = nn.LSTM(d_model, d_model, num_layers=n_layers, batch_first=True,
+                           dropout=dropout if n_layers > 1 else 0.0)
         self.heads = Heads(d_model, n_desc, horizons, quantiles)
+        self.drop = nn.Dropout(dropout) if dropout > 0 else None
 
     def forward(self, x, xmask, u):
         h, _ = self.rnn(self.inp(torch.cat([x, xmask, u], -1)))
-        return self.heads(h)
+        return self.heads(self.drop(h) if self.drop is not None else h)
 
 
 class PINNMLP(nn.Module):
@@ -198,12 +313,20 @@ class PINNMLP(nn.Module):
 
 
 def build_model(kind: str, n_desc: int, n_ctrl: int, mcfg: Dict) -> nn.Module:
-    hz, qs = mcfg["horizons_frames"], mcfg["quantiles"]
+    """n_desc = number of state columns (12 descriptors + optional shape coefficients).
+    The LSTM keeps its 2 layers whatever model.n_layers says (as before the options existed)."""
+    from .features import model_horizons, options
+    o = options(mcfg)
+    hz, qs = model_horizons(mcfg), mcfg["quantiles"]
     if kind == "ssm":
         return PhysicsSSM(n_desc, n_ctrl, hz, qs, mcfg.get("d_model", 128),
-                          mcfg.get("n_layers", 4), mcfg.get("d_state", 16))
+                          mcfg.get("n_layers", 4), mcfg.get("d_state", 16),
+                          dropout=float(o["dropout"]), osc=o["osc_states"],
+                          osc_periods=tuple(o["osc_period_frames"]))
+    if o["osc_states"]:
+        raise ValueError("model.osc_states is an option of the SSM blocks (kind 'ssm') only")
     if kind == "lstm":
-        return LSTMModel(n_desc, n_ctrl, hz, qs, mcfg.get("d_model", 128))
+        return LSTMModel(n_desc, n_ctrl, hz, qs, mcfg.get("d_model", 128), dropout=float(o["dropout"]))
     if kind == "pinn":
         return PINNMLP(n_desc, n_ctrl, hz, qs)
     raise ValueError(kind)

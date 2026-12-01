@@ -178,6 +178,31 @@ python scripts/03_train.py --config configs/package12.yaml --protocol lolo --par
   (`outputs_pk12/stage3/<tag>/<model>_seed<k>.json`, `summary_*.csv`, `per_cycle_*.csv`)
 - `notebooks/kaggle_package12_forecast.ipynb` runs all of it on a Kaggle GPU (`--device cuda`)
 
+### Ablation ladder V0 – V5 (`scripts/run_ablation.py`, `notebooks/kaggle_package12_ablation.ipynb`)
+
+Seven model options, each a `model:` key that is off by default (with all of them off the results
+are those of the run before the options existed: `tests/test_stage3.py`), explained in
+`droplet/stage3/features.py`: `target_mode` (delta), `targets` + `smooth_frames` (causal input,
+symmetric target), `dropout` (small model), `sequence_mode` (whole-cycle training, recurrent
+evaluation from frame 0), `shape_latent` (12 SDF PCA coefficients, PCA fitted on the training tables
+of each split), `forecast_mode` (one-frame rollout, 10-step unroll in training), `osc_states`
+(complex A in the SSM blocks). The steps are listed under `ablation:` in `configs/package12.yaml`.
+
+```bash
+python scripts/import_aligned_cycles.py aligned.npz --config configs/package12.yaml --shape-pcs 12
+python scripts/run_ablation.py prep                     # CPU, once: scaler, hold, ridge per split
+python scripts/run_ablation.py plan --phase cycles      # two queues balanced on estimated time
+CUDA_VISIBLE_DEVICES=0 python scripts/run_ablation.py worker --phase cycles --queue 0 &
+CUDA_VISIBLE_DEVICES=1 python scripts/run_ablation.py worker --phase cycles --queue 1
+python scripts/run_ablation.py collect                  # metrics.csv, summary.md, trajectories.png, timing.csv
+python scripts/run_ablation.py plan --phase lolo        # best SSM step, leave one current out; workers, collect
+```
+
+References: hold (y(t+h) = y(t)) and ridge (`droplet/stage3/baselines.py`: lags minus the last
+frame -> delta, one model per quantity and horizon, penalty chosen on the validation cycle). The
+main comparison uses only test steps with >= 150 frames seen; 20-99 and 100-149 are reported
+apart, with ridge refitted on N = 20 / 100 frames.
+
 ## Phase 0 results (No 26; heuristic first look, not the transfer detector)
 
 | Check | Result |

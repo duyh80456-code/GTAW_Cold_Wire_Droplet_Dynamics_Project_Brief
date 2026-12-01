@@ -22,8 +22,17 @@ What the table is and is not:
     frame of the largest area drop in the last part of the cycle (--tail). No threshold is tuned.
   * The frame rate is not in the bundle: t_s is the frame index divided by video.capture_fps of
     the config (1 -> "seconds" are frames).
+
+--shape-pcs K additionally writes K PCA coefficients of the aligned SDF (sdf_lr) for every frame,
+once per whole-table split of the ablation (scripts/03_train.py: ablation_splits = the withheld
+cycles and every leave-one-<ablation.lolo_param>-out fold). The PCA of a split is fitted on the
+frames of that split's TRAINING tables only:
+    <paths.outputs>/shape/<split>/pk12_<name>.csv   frame, shape_pc1 .. shape_pcK
+    <paths.outputs>/shape/<split>/pca.npz           mean, components, explained_variance_ratio
+    <paths.outputs>/shape/<split>/split.json        the tables of train / val / test
 """
 import argparse
+import importlib
 import json
 from pathlib import Path
 
@@ -34,6 +43,8 @@ import pandas as pd
 from droplet.config import Geometry, capture_fps, load_config
 from droplet.io import LABEL_METHOD
 from droplet.stage1.descriptors import DESCRIPTORS, compute_descriptors
+from droplet.stage3.features import shape_cols, shape_pcs_from_sdf
+from droplet.validation.splits import TEST, TRAIN, VAL
 
 PREFIX = "pk12_"
 NO_IMAGE = ("plume", "glare", "confidence")      # need the camera image, which the bundle lacks
@@ -72,6 +83,8 @@ def main():
     ap.add_argument("--config", default="configs/package12.yaml")
     ap.add_argument("--tail", type=float, default=0.25,
                     help="the closing transfer is searched in this last fraction of the cycle")
+    ap.add_argument("--shape-pcs", type=int, default=0,
+                    help="K > 0: also write K PCA coefficients of sdf_lr per frame (per split)")
     args = ap.parse_args()
     cfg = load_config(args.config)
     fps = capture_fps(cfg)
@@ -116,6 +129,38 @@ def main():
     pd.DataFrame(cond).to_csv(cpath, index=False)
     print(f"{len(names)} cycles, {total} frames in total -> {out.relative_to(_common.ROOT)}; "
           f"conditions -> {cpath.relative_to(_common.ROOT)}")
+    if args.shape_pcs > 0:
+        sdf = {PREFIX + name: z["sdf_lr"][cyc == ci].astype(np.float32).reshape(int((cyc == ci).sum()), -1)
+               for ci, name in enumerate(names)}
+        write_shape_pcs(cfg, sdf, args.shape_pcs)
+
+
+def write_shape_pcs(cfg, sdf, k):
+    t3 = importlib.import_module("03_train")
+    cond, tables = t3.load_real(cfg)
+    for s, a in sdf.items():
+        if len(a) != len(tables[s]):
+            raise SystemExit(f"{s}: {len(a)} SDF frames but {len(tables[s])} table rows")
+    root = _common.ROOT / cfg["paths"]["outputs"] / "shape"
+    splits = t3.ablation_splits(cond, tables, cfg, (cfg.get("ablation") or {}).get("lolo_param"))
+    for name, split in splits.items():
+        train = sorted(s for s, v in split.items() if v == TRAIN)
+        pcs, pca = shape_pcs_from_sdf(sdf, train, k)
+        d = root / name
+        d.mkdir(parents=True, exist_ok=True)
+        for s, c in pcs.items():
+            df = pd.DataFrame(c, columns=shape_cols(k))
+            df.insert(0, "frame", np.arange(len(c)))
+            df.to_csv(d / f"{s}.csv", index=False)
+        np.savez(d / "pca.npz", **pca)
+        json.dump({"train": train, "val": sorted(s for s, v in split.items() if v == VAL),
+                   "test": sorted(s for s, v in split.items() if v == TEST),
+                   "k": k, "fitted_on": "training tables only",
+                   "explained_variance_ratio": [float(x) for x in pca["explained_variance_ratio"]]},
+                  open(d / "split.json", "w"), indent=2)
+        print(f"shape PCA [{name}]: K={k} fitted on {len(train)} training tables "
+              f"({sum(len(sdf[s]) for s in train)} frames), explained variance "
+              f"{100 * pca['explained_variance_ratio'].sum():.1f} % -> {d.relative_to(_common.ROOT)}")
 
 
 if __name__ == "__main__":
