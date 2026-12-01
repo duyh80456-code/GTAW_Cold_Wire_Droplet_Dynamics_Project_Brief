@@ -1,0 +1,105 @@
+# Default configuration. Values marked TO CONFIRM must come from the experiment log.
+
+paths:
+  conditions: data/conditions.csv
+  outputs: outputs
+
+# TIME BASE. The videos (Supriadi 2022, Cranfield) were recorded at 1500 frames/s and the files
+# play them back at 60 frames/s. Every duration below is in REAL seconds and is converted to
+# frames with capture_fps (droplet/config.py: resolve_time). playback_fps is only what the
+# container says; scripts/00_audit.py checks it against the file and never uses it for time.
+video:
+  capture_fps: 1500.0
+  playback_fps: 60.0
+
+# Per-video geometry in full-resolution pixel coordinates. Videos not listed here fall
+# back to `geometry_default`. Produce/verify these with scripts/00_audit.py (it writes a preview).
+geometry_default:
+  roi_size: 256
+  roi_origin: null          # [x0, y0] full-frame pixels; null -> must be set per video
+  tip: null                 # wire tip in ROI coordinates [x, y] ...
+  tip_frame: null           # ... or in full-frame pixels [x, y] (takes precedence over tip)
+  wire_dir: null            # unit-ish vector from the tip back along the wire, [dx, dy]
+  pool_line: null           # two ROI points [[x1, y1], [x2, y2]] on the pool surface under the droplet
+  wire_diameter_px: null    # null -> measured automatically from the median image
+
+# tip_frame values checked on 2026-11-23 against the median frame and single frames
+# (outputs/audit/<stem>/preview.png): each lies on the end of the solid wire, on its upper edge.
+geometry:
+  "No 26 1500 mms 35mms":
+    roi_origin: [672, 322]  # fixed: data/annotations/No 26* were cut with this ROI
+    tip_frame: [800, 452]
+    wire_dir: [0.94, -0.33]
+  "No 27 0.0 mm from melt pool":
+    roi_origin: [745, 310]
+    tip_frame: [870, 445]
+    wire_dir: [0.93, -0.36]
+  "No 31 4 mm from melt pool":
+    roi_origin: [737, 320]
+    tip_frame: [862, 455]
+    wire_dir: [0.93, -0.36]
+
+material: stainless_304     # used when data/conditions.csv has no material for a video
+
+segmentation:
+  method: classical         # classical | unet | sam2
+  classical:
+    blur: 5
+    block: 61               # adaptive-threshold neighbourhood (px)
+    C: 6
+    search_radius: 100      # px around the tip
+    max_along: 110          # px behind the tip along the wire
+    wire_exclude_after: 60  # exclude the wire band further than this behind the tip (px)
+  unet:
+    base_channels: 16
+    classes: [background, droplet, wire]
+    epochs: 60
+    batch_size: 8
+    lr: 1.0e-3
+
+events:
+  area_drop_frac: 0.25      # transfer if the area drops below (1 - frac) x the area before ...
+  persist_frames: 5         # ... and stays there: median of 5 valid frames after vs 5 before
+                            #     (0 = compare single frames A(t) vs A(t-1), legacy)
+  glare_mode: confirm       # off | confirm | or. confirm: a glare jump within +-glare_window_s
+                            #     confirms / dates an area drop but never creates a transfer
+  glare_z: 5.0              # glare jump = saturated fraction near the tip rises by this many robust SDs
+  glare_window_s: 0.005
+  refractory_s: 0.05        # two transfers cannot be closer than this
+  drop_zero_q: true         # remove flags whose Q_transfer is 0
+  baseline:                 # overrides for the classical baseline (outputs/baseline_classical)
+    glare_mode: or
+    persist_frames: 0
+    drop_zero_q: false
+
+model:
+  history_s: 0.4            # 600 frames
+  horizons_s: [0.05, 0.1, 0.2]  # 75 / 150 / 300 frames; nowcast (0) and one frame (1) are always added
+  supervised_s: 0.1         # loss on the last 150 frames of every window
+  window_hop_s: 0.02        # a training window starts every 30 frames
+  quantiles: [0.1, 0.5, 0.9]
+  d_model: 128
+  n_layers: 4
+  d_state: 16
+  lambdas: [1.0, 0.8, 0.5]  # data, mass, detach
+  kappa: 1.5
+  detach_only_when_pendant: true
+  mass_only_when_pendant: true
+  pendant_if_gap_unknown: false # tables from a segmenter without a pool line: gap is NaN -> NOT
+                                # pendant (no physics). Label-mask tables do not use the gap at all:
+                                # pendant = valid mask with area > 0 (droplet/stage3/dataset.py)
+  detach_max_horizon_frames: 1  # Tate hinge uses the force balance at tau -> next frame only
+  mass_min_horizon_s: 0.02      # 30 frames; shorter horizons feed less volume than the measurement noise
+  lr: 3.0e-4
+  weight_decay: 0.01
+  batch_size: 64
+  max_epochs: 200
+  patience: 15
+  seeds: [0, 1, 2, 3, 4]
+  # a value missing in data/conditions.csv is masked at the model input (not replaced by 0)
+  control_inputs: [current_A, wire_height_mm, wire_feed_mm_s, travel_speed_mm_s]
+
+splits:
+  mode: contiguous          # contiguous | random_cycles
+  fractions: [0.7, 0.15, 0.15]
+  purge_s: null             # gap between splits; null -> the largest horizon (0.2 s = 300 frames)

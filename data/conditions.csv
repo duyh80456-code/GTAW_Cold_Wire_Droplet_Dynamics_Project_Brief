@@ -1,0 +1,4 @@
+video,condition_id,param_a_raw,param_b_raw,current_A,wire_height_mm,wire_feed_mm_s,travel_speed_mm_s,wire_diameter_mm,material,notes
+No 26 1500 mms 35mms.mov,26,1500,35,,,1500,1.5,1.0,stainless_304,wire_feed_mm_s = 1500 and travel_speed_mm_s = 1.5 after Table 1 of Supriadi (2022); wire_diameter_mm = 1.0 and material = stainless_304 are ASSUMPTIONS (not measured); current_A and wire_height_mm unknown -> masked
+No 27 0.0 mm from melt pool.mov,27,,,,0.0,,,,,"wire_height_mm = 0.0 read off the file name; feed, travel speed, wire diameter and material for this video were not given to the agent (2026-12-01) -> fill in from Table 1 of Supriadi (2022)"
+No 31 4 mm from melt pool.mov,31,,,,4.0,,,,,"wire_height_mm = 4.0 read off the file name; feed, travel speed, wire diameter and material for this video were not given to the agent (2026-12-01) -> fill in from Table 1 of Supriadi (2022)"
