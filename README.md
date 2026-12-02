@@ -219,6 +219,12 @@ CUDA_VISIBLE_DEVICES=1 python scripts/run_learning_curve.py worker --shard 0 --q
 python scripts/merge_learning_curve.py shard0 shard1    # CPU: metrics.csv, summary.md, learning_curve.png, timing.csv
 ```
 
+Variant `--variant fixed` (`learning_curve.variants.fixed`, outputs in `outputs_pk12/learning_curve_fixed/`):
+the same draws, but all k cycles train; SSM trains exactly `model.fixed_steps` = 800 steps (cosine
+lr to 0, last weights, no early stopping; R² at steps 200/400/600/800 kept for the record only);
+ridge penalty by leaving one training cycle out, grid 10^-6 .. 10^10. Merge with
+`merge_learning_curve.py --variant fixed shard0 shard1 --compare outputs_pk12/learning_curve/metrics.csv`.
+
 ## Phase 0 results (No 26; heuristic first look, not the transfer detector)
 
 | Check | Result |

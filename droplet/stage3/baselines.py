@@ -93,6 +93,55 @@ class RidgeBank:
                                           "alpha_on_grid_edge": best in (self.alphas[0], self.alphas[-1])}
         return self
 
+    def fit_cv(self, videos: Sequence[VideoSeries], ys: Scaler) -> "RidgeBank":
+        """Fit on EVERY training series (split == 0); the penalty of each (horizon, quantity) is
+        chosen by leaving out one training series at a time (pooled squared error over the
+        left-out series). Validation / test series are never read."""
+        train = [v for v in videos if (v.split == 0).any()]
+        if len(train) < 2:
+            raise RuntimeError("leave-one-cycle-out needs at least 2 training series")
+        for h in self.H:
+            parts = []
+            for v in train:
+                xz, tz, ii, oi = self._series(v, ys)
+                _, X, Y = _rows(xz, tz, len(v.y), self.N, h, ii, oi, v.split, 0)
+                if len(X):
+                    parts.append((v.name, X, Y))
+            if len(parts) < 2:
+                raise RuntimeError(f"ridge N={self.N} h={h}: fewer than 2 training series with rows")
+            stats = [(len(X), X.sum(0), Y.sum(0), X.T @ X, X.T @ Y) for _, X, Y in parts]
+
+            def solve(use):
+                n = sum(stats[i][0] for i in use)
+                mx = sum(stats[i][1] for i in use) / n
+                my = sum(stats[i][2] for i in use) / n
+                G = sum(stats[i][3] for i in use) - n * np.outer(mx, mx)
+                B = sum(stats[i][4] for i in use) - n * np.outer(mx, my)
+                w, V = np.linalg.eigh((G + G.T) / 2)
+                return mx, my, np.clip(w, 0.0, None), V, V.T @ B           # W(a) = V diag(1/(w+a)) VtB
+
+            sse = np.zeros((len(self.alphas), len(self.Q)))
+            nval = 0
+            for j, (_, Xv, Yv) in enumerate(parts):
+                mx, my, w, V, VtB = solve([i for i in range(len(parts)) if i != j])
+                P = (Xv - mx) @ V
+                for ai, a in enumerate(self.alphas):
+                    pred = P @ (VtB / (w + a)[:, None]) + my
+                    sse[ai] += ((pred - Yv) ** 2).sum(0)
+                nval += len(Xv)
+            mx, my, w, V, VtB = solve(range(len(parts)))
+            n_train = sum(len(X) for _, X, _ in parts)
+            for qi, q in enumerate(self.Q):
+                ai = int(np.argmin(sse[:, qi]))
+                best = self.alphas[ai]
+                W = V @ (VtB[:, qi] / (w + best))
+                self.coef[(h, q)] = (W, float(my[qi] - mx @ W))
+                self.info[f"h{h}/{q}"] = {"alpha": best, "cv_rmse_z": float(np.sqrt(sse[ai, qi] / nval)),
+                                          "n_train": int(n_train), "n_folds": len(parts),
+                                          "selection": "leave one training cycle out",
+                                          "alpha_on_grid_edge": best in (self.alphas[0], self.alphas[-1])}
+        return self
+
     def predict(self, v: VideoSeries, ys: Scaler) -> np.ndarray:
         """(n, len(H), len(Q)) physical units; NaN where the forecast cannot be made
         (t < N-1, t + h past the end, or a missing input)."""

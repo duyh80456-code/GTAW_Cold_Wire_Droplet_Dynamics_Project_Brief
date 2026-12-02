@@ -174,11 +174,59 @@ def _step_losses(model, b, mcfg, phys: Optional[PhysicsLoss], use_physics: bool,
     return out, L
 
 
+def _train_fixed_steps(kind, model, dl, opt, steps, mcfg, phys, use_physics, wts_t, log, monitor,
+                       ckpt, ys, us, targets, videos) -> List[Dict]:
+    """`steps` optimiser steps, cosine learning rate to 0 at the last step; weights of the last
+    step saved to `ckpt`. History: mean training losses of every log_every steps, monitor rows."""
+    import math
+    every = int(mcfg.get("log_every", 50))
+    mon_at = set(int(x) for x in (mcfg.get("monitor_steps") or []))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: 0.5 * (1.0 + math.cos(math.pi * min(s, steps) / steps)))
+    history, agg, n_agg, step, t0 = [], {}, 0, 0, time.time()
+    model.train()
+    while step < steps:
+        for b in dl:                                    # a new shuffle every pass
+            _, L = _step_losses(model, b, mcfg, phys, use_physics, wts_t)
+            opt.zero_grad()
+            L["total"].backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            step += 1
+            for k, v in L.items():
+                agg[k] = agg.get(k, 0.0) + float(v)
+            n_agg += 1
+            if step % every == 0 or step == steps:
+                row = {"step": step, "lr": opt.param_groups[0]["lr"],
+                       **{f"train_{k}": v / n_agg for k, v in agg.items()}}
+                history.append(row)
+                log(f"[{kind}] step {step:4d} train {row['train_total']:.4f} lr {row['lr']:.2e} "
+                    f"{time.time() - t0:.1f}s")
+                agg, n_agg = {}, 0
+            if step in mon_at and monitor is not None:
+                m = monitor(model, step)
+                model.train()
+                history.append({"step": step, "monitor": m})
+            if step >= steps:
+                break
+    torch.save({"kind": kind, "state_dict": model.state_dict(), "mcfg": mcfg,
+                "y_scaler": ys.state_dict(), "u_scaler": us.state_dict(),
+                "cols": list(videos[0].cols), "target_cols": targets, "step": step}, ckpt)
+    return history
+
+
 def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out_dir,
                 use_physics: Optional[bool] = None, log: Callable = print,
                 max_epochs: Optional[int] = None, device: Optional[str] = None,
-                scalers: Optional[tuple] = None) -> Dict:
+                scalers: Optional[tuple] = None, monitor: Optional[Callable] = None) -> Dict:
     """Train one model with one seed; early stopping on the validation data loss.
+    model.fixed_steps = N (default off): instead, exactly N optimiser steps (batches drawn from
+    reshuffled passes over the training windows), learning rate cosine-annealed from model.lr to
+    0 at step N, NO early stopping and no checkpoint selection: the weights of step N are kept.
+    The training loss is logged every model.log_every steps (default 50); `monitor(model, step)`
+    is called at the steps of model.monitor_steps (its return value goes into the history; it
+    must not be used to select anything).
     `device`: "cpu", "cuda", ... (default: cuda when available).
     `scalers` (y_scaler, u_scaler): prepared once on the training split (scripts/run_ablation.py);
     default: fitted here on the training frames.
@@ -227,7 +275,7 @@ def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs)
     best, bad, history = np.inf, 0, []
     val_empty = len(ds[VAL]) == 0
-    if val_empty:
+    if val_empty and not int(mcfg.get("fixed_steps") or 0):
         log(f"[{kind}] WARNING: the validation split is EMPTY -> no early stopping on held-out "
             "data; the checkpoint is selected on the TRAINING data loss (val_empty = true in the "
             "result file). Do not read the selected epoch as validated.")
@@ -235,6 +283,11 @@ def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out
     log(f"[{kind}] params={n_params(model):,} train windows={len(ds[TRAIN])} "
         f"val windows={len(ds[VAL])} device={dev} physics={use_physics} pendant frames={100 * pend:.1f} % "
         f"targets={targets}")
+    fixed = int(mcfg.get("fixed_steps") or 0)
+    if fixed:
+        history = _train_fixed_steps(kind, model, dl, opt, fixed, mcfg, phys, use_physics, wts_t, log,
+                                     monitor, ckpt, ys, us, targets, videos)
+        epochs, best = 0, float("nan")                    # the epoch loop below is skipped
     for ep in range(epochs):
         model.train()
         t0, agg = time.time(), {}
@@ -265,10 +318,13 @@ def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out
                 break
     state = torch.load(ckpt, map_location=dev)
     model.load_state_dict(state["state_dict"])
-    result = {"kind": kind, "seed": seed, "best_val": best, "epochs": len(history),
+    result = {"kind": kind, "seed": seed, "best_val": best,
+              "epochs": (fixed * 1.0 / max(len(dl), 1)) if fixed else len(history),
               "physics": bool(use_physics), "pendant_frac": pend, "target_cols": targets,
               "val_empty": bool(val_empty),
-              "checkpoint_selected_on": "train data loss" if val_empty else "val data loss",
+              "checkpoint_selected_on": ("last step (fixed_steps, no selection)" if fixed else
+                                         "train data loss" if val_empty else "val data loss"),
+              "fixed_steps": fixed, "batches_per_epoch": len(dl),
               "device": str(dev),
               "windows": {"train": len(ds[TRAIN]), "val": len(ds[VAL]), "test": len(ds[2])},
               "tables": {name: sorted({v.name for v in videos if (v.split == k).any()})

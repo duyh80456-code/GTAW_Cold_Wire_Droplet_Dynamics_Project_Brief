@@ -859,6 +859,7 @@ def _fake_shard(root, lc, folds, keys, rng):
         preds = {"ssm": {s: series[s][:, None, :, None] + rng.normal(size=(260, len(H), len(Q), 3)) for s in test},
                  "ridge": {s: series[s][:, None, :] + rng.normal(size=(260, len(H), len(Q))) for s in test},
                  "hold": {s: np.repeat(series[s][:, None, :], len(H), 1) for s in test}}
+        preds["ssm_step800"] = preds["ssm"]                            # the last monitored step
         for m, p in preds.items():
             np.savez_compressed(root / f"predictions_{f}_{k}_{r}_{m}.npz", **LC.flatten(test, series, p, H, Q))
         d = root / "runs" / f"f{f}_k{k}_r{r}"
@@ -893,14 +894,91 @@ def test_learning_curve_merge_does_not_depend_on_the_shard_order(tmp_path):
               ].groupby(["k", "r", "quantity", "horizon"]).n.sum()
     assert (n_g.groupby(["k", "r", "quantity", "horizon"]).sum() == n_all).all()   # groups split the 12
     pooled = a[(a.fold == "all") & (a.cycle == "all") & (a.group == "all")]
-    assert set(pooled.n_folds) == {4} and len(pooled) == 2 * 2 * 3 * len(lc["quantities"]) * len(lc["horizons"])
+    assert set(pooled.n_folds) == {4} and len(pooled) == 2 * 2 * 4 * len(lc["quantities"]) * len(lc["horizons"])
     hold = pooled[pooled.model == "hold"]
     assert np.allclose(hold.skill, 0.0)                               # hold against itself
     # only origins with >= min_seen frames seen are scored
     n_expect = 12 * sum(260 - h - (lc["min_seen"] - 1) for h in lc["horizons"]) / len(lc["horizons"])
     assert np.allclose(pooled.groupby("horizon").n.first().mean(), n_expect)
-    mg.write_summary(a, ra_, [], lc, tmp_path / "summary.md", 8)
+    st = pooled[pooled.model == "ssm_step800"].set_index(["k", "r", "quantity", "horizon"]).r2
+    fin = pooled[pooled.model == "ssm"].set_index(["k", "r", "quantity", "horizon"]).r2
+    assert len(st) and np.allclose(st.sort_index(), fin.sort_index())          # step 800 = final
+    mg.write_summary(a, ra_, [], lc, tmp_path / "summary.md", 8, old=a, label_old="itself")
     mg.plot(a, lc, tmp_path / "lc.png")
     mg.plot_by_length(a, lc, tmp_path / "lc_len.png")
     txt = (tmp_path / "summary.md").read_text()
     assert (tmp_path / "lc_len.png").exists() and "Table 1" in txt and "Table 4" in txt and "Table 5" in txt
+    assert "Table 6" in txt and "Table 7" in txt
+
+
+def test_learning_curve_fixed_variant_trains_on_every_drawn_cycle():
+    from droplet.stage3 import learning_curve as LC
+    cfg, lc0 = _lc_cfg()
+    lc = _script_module("run_learning_curve").lc_cfg(cfg, "fixed")
+    assert lc["validation"] is False and lc["model"]["fixed_steps"] == 800
+    for f in lc["folds"]:
+        for r in lc["draws"]:
+            for k in lc["ks"]:
+                a = LC.run_split(lc["folds"], f, r, k)
+                b = LC.run_split(lc["folds"], f, r, k, validation=False)
+                assert sorted(a) == sorted(b)                       # same drawn cycles as before
+                assert sum(v == LC.TRAIN for v in b.values()) == k and LC.VAL not in b.values()
+    alphas = _script_module("run_learning_curve").ridge_alphas(lc)
+    from droplet.stage3.baselines import ALPHAS
+    assert np.isclose(min(alphas), min(ALPHAS) / 100) and np.isclose(max(alphas), max(ALPHAS) * 100)
+
+
+def test_ridge_leave_one_cycle_out_uses_training_cycles_only():
+    from droplet.stage3.baselines import RidgeBank
+    from droplet.stage3.train import fit_scalers
+    split = {"c0": 0, "c1": 0, "c2": 0, "c3": 2, "c4": 1}
+    lengths = [200, 210, 220, 205, 215]
+
+    def fitted(scale_other):
+        vids = _one_cycle_videos(lengths, split)
+        for v in vids:
+            if split[v.name] != 0:
+                v.y = v.y * scale_other + 50 * (scale_other != 1)
+        ys, _ = fit_scalers(vids)
+        return ys, RidgeBank(20, [1, 10], ["area_mm2", "xc_mm"], ["area_mm2", "xc_mm"],
+                             {"smooth_frames": 1}).fit_cv(vids, ys), vids
+
+    ys, b1, vids = fitted(1.0)
+    _, b2, _ = fitted(9.0)
+    for key, (w, b) in b1.coef.items():
+        assert np.allclose(w, b2.coef[key][0]) and np.isclose(b, b2.coef[key][1])
+    assert b1.info == b2.info and all(x["n_folds"] == 3 for x in b1.info.values())
+    # the final model = plain ridge on every training row with the chosen penalty
+    from droplet.stage3.baselines import _rows
+    for h in (1, 10):
+        X, Y = [], []
+        for v in vids[:3]:
+            xz, tz, ii, oi = b1._series(v, ys)
+            _, x, y = _rows(xz, tz, len(v.y), 20, h, ii, oi, v.split, 0)
+            X.append(x), Y.append(y)
+        X, Y = np.concatenate(X), np.concatenate(Y)
+        for qi, q in enumerate(["area_mm2", "xc_mm"]):
+            a = b1.info[f"h{h}/{q}"]["alpha"]
+            Xc = X - X.mean(0)
+            w = np.linalg.solve(Xc.T @ Xc + a * np.eye(X.shape[1]), Xc.T @ (Y[:, qi] - Y[:, qi].mean()))
+            assert np.allclose(w, b1.coef[(h, q)][0], rtol=1e-5, atol=1e-8)
+
+
+def test_fixed_steps_training_keeps_the_last_step(synthetic_videos, tmp_path):
+    _, vids = synthetic_videos
+    cfg = {**MCFG, "fixed_steps": 6, "log_every": 2, "monitor_steps": [3, 6], "batch_size": 4}
+    seen = []
+
+    def monitor(model, step):
+        seen.append(step)
+        return {"ok": True}
+
+    r = train_model("ssm", vids, cfg, seed=0, out_dir=tmp_path, log=lambda *a: None, monitor=monitor)
+    res = r["result"]
+    assert seen == [3, 6] and res["fixed_steps"] == 6 and np.isnan(res["best_val"])
+    assert [h["step"] for h in res["history"] if "train_total" in h] == [2, 4, 6]
+    assert res["history"][-2]["lr"] == pytest.approx(0.0, abs=1e-12)          # cosine to 0 at step 6
+    assert res["checkpoint_selected_on"].startswith("last step")
+    saved = torch.load(res["checkpoint"], map_location="cpu")["state_dict"]
+    for k, v in r["model"].state_dict().items():
+        assert torch.equal(v.cpu(), saved[k])

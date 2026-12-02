@@ -52,10 +52,11 @@ def draw_subset(folds: Dict, fold: int, r: int, k: int):
     return order[:k], order[0]
 
 
-def run_split(folds: Dict, fold: int, r: int, k: int) -> Dict[str, int]:
-    """{stem: TRAIN / VAL / TEST} of one run; the pool cycles outside the subset are absent."""
+def run_split(folds: Dict, fold: int, r: int, k: int, validation: bool = True) -> Dict[str, int]:
+    """{stem: TRAIN / VAL / TEST} of one run; the pool cycles outside the subset are absent.
+    validation = False: the first cycle of the draw trains too (all k cycles are TRAIN)."""
     sub, val = draw_subset(folds, fold, r, k)
-    split = {s: (VAL if s == val else TRAIN) for s in sub}
+    split = {s: (VAL if (validation and s == val) else TRAIN) for s in sub}
     split.update({s: TEST for s in folds[fold]})
     return split
 

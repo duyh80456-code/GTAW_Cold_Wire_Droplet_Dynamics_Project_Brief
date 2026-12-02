@@ -107,3 +107,19 @@ learning_curve:
   # minutes of one V0 SSM run with 8 training cycles (ablation timing.csv, mean of 3 seeds);
   # a run with k cycles is estimated at this * k / 9 (only used to balance the two GPU queues)
   est_minutes_k9: 8.25
+  # Variants (--variant <name>): overrides of the keys above and of the `model:` section.
+  # The run without --variant is the first one (early stopping on the first cycle of the draw).
+  variants:
+    fixed:
+      # all k drawn cycles train (same draws and order as above, no validation cycle)
+      validation: false
+      # ridge fitted on the k cycles; penalty by leaving out one training cycle at a time;
+      # grid 10^-6 .. 10^10 (2 decades wider on each side than baselines.ALPHAS)
+      ridge_selection: leave_one_cycle_out
+      ridge_alphas_log10: [-6.0, 10.0, 0.5]
+      # SSM: exactly 800 optimiser steps for every k, cosine lr 3e-4 -> 0 at step 800,
+      # weights of the last step (no early stopping, no checkpoint selection)
+      model: {fixed_steps: 800, batch_size: 64, lr: 3.0e-4, log_every: 50,
+              monitor_steps: [200, 400, 600, 800]}
+      est_minutes_per_run: 6.0           # same number of steps for every k
+      outputs: learning_curve_fixed

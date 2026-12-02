@@ -44,6 +44,9 @@ def find_runs(dirs):
                 if len(hits) != 1:
                     raise SystemExit(f"run {key}: {len(hits)} files for model {m} under {d}")
                 pred[m] = hits[0]
+            # predictions at the monitored steps (fixed-step training; for the record only)
+            for h in sorted(Path(d).rglob(f"predictions_{key[0]}_{key[1]}_{key[2]}_ssm_step*.npz")):
+                pred[h.stem.split("_")[-1].replace("step", "ssm_step")] = h
             runs[key], seen_at[key] = {**info, "pred": pred}, f
         for f in sorted(Path(d).rglob("runs/f*_k*_r*/failed.json")):
             if not (f.parent / "done.json").exists():
@@ -89,7 +92,10 @@ def merge(dirs, lc):
                          "val_windows": info["val_windows"], "epochs": info["epochs"],
                          "shard": info["shard"], "queue": info["queue"], "gpu": info["gpu"],
                          "minutes": info["seconds"] / 60, "ssm_minutes": info["ssm_seconds"] / 60,
-                         "ridge_seconds": info["ridge_seconds"]})
+                         "ridge_seconds": info["ridge_seconds"],
+                         "fixed_steps": info.get("fixed_steps", 0),
+                         "ridge_edge": len(info.get("ridge_edge") or []),
+                         "ridge_edge_cells": ";".join(info.get("ridge_edge") or [])})
     rdf = pd.DataFrame(run_rows)
     cache = {}
 
@@ -113,7 +119,10 @@ def merge(dirs, lc):
                 "train_frames": int(sub.train_frames.sum()), "train_windows": int(sub.train_windows.sum()),
                 "n_folds": len(keys)}
             hold = LC.sort_entries(LC.concat([pred(key, "hold") for key in keys]))
-            for m in MODELS:
+            step_models = sorted({m for key in keys for m in runs[key]["pred"] if m.startswith("ssm_step")},
+                                 key=lambda m: int(m[8:]))
+            step_models = [m for m in step_models if all(m in runs[key]["pred"] for key in keys)]
+            for m in list(MODELS) + step_models:
                 p = LC.sort_entries(LC.concat([pred(key, m) for key in keys]))
                 if not LC.same_entries(p, hold):
                     raise SystemExit(f"k {k} r {r} {m}: entries differ from hold")
@@ -249,7 +258,7 @@ def plot_by_length(df, lc, path):
         ax.axhline(hv, color="0.4", ls="--", lw=1, label=f"hold ({hv:.2f})")
         n = len(length_groups(lc)[g])
         ax.set_title(f"{g} test cycles ({n}), ≥ {lc['min_seen']} frames seen", fontsize=9)
-        ax.set_xlabel("k (cycles drawn; k − 1 train + 1 validation)")
+        ax.set_xlabel(k_label(lc))
         ax.set_xticks(sorted(cm.k.unique()))
         ax.grid(alpha=0.3)
         ax.legend(fontsize=8)
@@ -258,16 +267,71 @@ def plot_by_length(df, lc, path):
     fig.savefig(path, dpi=130)
 
 
-def write_summary(df, rdf, failed, lc, path, expected):
+def k_label(lc):
+    return ("k (cycles drawn; k − 1 train + 1 validation)" if lc.get("validation", True)
+            else "k (cycles drawn, all train)")
+
+
+def training_text(lc):
+    if lc.get("validation", True):
+        return ("k cycles = k − 1 training cycles + 1 validation cycle (early stopping, ridge penalty). ")
+    m = lc.get("model") or {}
+    return (f"All k drawn cycles train (no validation cycle). SSM: exactly {m.get('fixed_steps')} "
+            f"optimiser steps for every k (batch {m.get('batch_size')}, lr {m.get('lr')} cosine to 0 at the "
+            "last step), weights of the last step, no early stopping, no checkpoint selection. "
+            "Ridge: fitted on the k cycles, penalty chosen by leaving out one training cycle at a time "
+            f"(grid 10^{lc['ridge_alphas_log10'][0]:g} .. 10^{lc['ridge_alphas_log10'][1]:g}). ")
+
+
+def step_table(df, ks):
+    """Table 6: SSM R² (16-cell mean) at the monitored steps, per k and group."""
+    sm = sorted({m for m in df.model.unique() if m.startswith("ssm_step")}, key=lambda m: int(m[8:]))
+    if not sm:
+        return []
+    groups = [g for g in ("all", "long", "short") if (df.group == g).any()]
+    out = ["## Table 6: SSM R² (mean of the 16 cells) at the monitored training steps", "",
+           "Predictions saved during training at these steps; for the record only (nothing was "
+           "selected on them). The last step = the final model.", "",
+           "| group | k | " + " | ".join(f"step {m[8:]}" for m in sm) + " |", "|---|---|" + "---|" * len(sm)]
+    for g in groups:
+        cms = {m: cell_mean(df, "r2", g) for m in sm}
+        for k in ks:
+            out.append(f"| {g} | {k} | " + " | ".join(
+                _pm(cms[m][(cms[m].model == m) & (cms[m].k == k)].r2) for m in sm) + " |")
+    out.append("")
+    return out
+
+
+def compare_table(df, old, ks, label_old):
+    """Table 7: this run vs an earlier one (16-cell mean R² per k and group)."""
+    groups = [g for g in ("all", "long", "short") if (df.group == g).any() and (old.group == g).any()]
+    out = [f"## Table 7: this run vs {label_old} (R², mean of the 16 cells; ± over draws)", "",
+           "Δ = this run − earlier run, paired by fold, k and draw r (same subsets and test cycles).", "",
+           "| model | group | " + " | ".join(f"k = {k}: before → now (Δ)" for k in ks) + " |",
+           "|---|---|" + "---|" * len(ks)]
+    for m, lab in (("ssm", "SSM"), ("ridge", "ridge")):
+        for g in groups:
+            a, b = cell_mean(old, "r2", g), cell_mean(df, "r2", g)
+            cells = []
+            for k in ks:
+                x = a[(a.model == m) & (a.k == k)].set_index("r").r2
+                y = b[(b.model == m) & (b.k == k)].set_index("r").r2
+                cells.append(f"{_pm(x)} → {_pm(y)} ({_pm((y - x).dropna())})")
+            out.append(f"| {lab} | {g} | " + " | ".join(cells) + " |")
+    out.append("")
+    return out
+
+
+def write_summary(df, rdf, failed, lc, path, expected, old=None, label_old="the earlier run"):
     Q, H = lc["quantities"], lc["horizons"]
     ks = sorted(df.k.unique()) if len(df) else []
-    out = ["# Learning curve — SSM V0 vs ridge vs hold (package12, 12 test cycles)", "",
+    title = "SSM V0" + (" (fixed steps)" if (lc.get("model") or {}).get("fixed_steps") else "")
+    out = [f"# Learning curve — {title} vs ridge vs hold (package12, 12 test cycles)", "",
            f"4 folds × k ∈ {lc['ks']} × draws {lc['draws']}; each fold keeps 3 test cycles, the "
            "other 9 are its pool. For each (k, r) the forecasts of the 4 folds are pooled (12 test "
            f"cycles), raw target, origins with ≥ {lc['min_seen']} frames seen. "
            "R² = 1 − SSE/SST; skill = 1 − RMSE/RMSE_hold. Cells: mean ± SD over the draws r. "
-           "k cycles = k − 1 training cycles + 1 validation cycle (early stopping, ridge penalty). "
-           f"Ridge: N = {lc['ridge_N']} frames, delta target, one model per quantity × horizon.",
+           + training_text(lc) + f"Ridge: N = {lc['ridge_N']} frames, delta target, one model per quantity × horizon.",
            "", f"Runs found: {len(rdf)} of {expected}."
            + ("" if len(rdf) == expected else " **Pooled scores of incomplete (k, r) use fewer folds: see n_folds in metrics.csv.**"), ""]
     if len(df):
@@ -322,12 +386,20 @@ def write_summary(df, rdf, failed, lc, path, expected):
                 out.append(f"| {cy} | {f} | " + " | ".join(_pm(g[g.k == k].r2) for k in ks) + " |")
             out.append("")
         out += group_tables(df, lc, ks)
+        out += step_table(df, ks)
+        if old is not None and len(old):
+            out += compare_table(df, old, ks, label_old)
     if len(rdf):
+        ne = int((rdf.ridge_edge > 0).sum())
+        cells = sorted({c for x in rdf.ridge_edge_cells for c in str(x).split(";") if c})
+        out += [f"Ridge penalty on the edge of the grid: {ne} of {len(rdf)} runs"
+                + (f" (cells: {', '.join(cells)}; {int(rdf.ridge_edge.sum())} run × cell in all)" if ne else "")
+                + ".", ""]
         out += ["## Runs", "", "| fold | k | r | validation | training cycles | currents (A: cycles, subset) "
                 "| train frames | train windows | epochs | minutes |", "|---|---|---|---|---|---|---|---|---|---|"]
         for _, x in rdf.sort_values(["fold", "r", "k"]).iterrows():
             out.append(f"| {x.fold} | {x.k} | {x.r} | {x.val_cycle} | {x.train_cycles.replace('pk12_', '')} "
-                       f"| {x.current_mix} | {x.train_frames} | {x.train_windows} | {x.epochs} | {x.minutes:.1f} |")
+                       f"| {x.current_mix} | {x.train_frames} | {x.train_windows} | {float(x.epochs):.4g} | {x.minutes:.1f} |")
         out += ["", "## Time", "", "| shard | queue | GPU | runs | minutes |", "|---|---|---|---|---|"]
         for (s, q, g), x in rdf.groupby(["shard", "queue", "gpu"]):
             out.append(f"| {s} | {q} | {g} | {len(x)} | {x.minutes.sum():.1f} |")
@@ -350,7 +422,7 @@ def plot(df, lc, path):
         a1.fill_between(mu.index, mu - sd, mu + sd, color=c, alpha=0.2, lw=0)
     hv = cm[cm.model == "hold"].r2.mean()
     a1.axhline(hv, color="0.4", ls="--", lw=1, label=f"hold ({hv:.2f})")
-    a1.set_xlabel("k (cycles drawn; k − 1 train + 1 validation)")
+    a1.set_xlabel(k_label(lc))
     a1.set_ylabel("R², mean of 16 cells")
     a1.set_title("12 test cycles pooled, ≥ %d frames seen" % lc["min_seen"], fontsize=9)
     a1.set_xticks(sorted(cm.k.unique()))
@@ -388,18 +460,26 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dirs", nargs="+", help="output folders of the shards")
     ap.add_argument("--config", default="configs/package12.yaml")
-    ap.add_argument("--out", help="default <paths.outputs>/learning_curve")
+    ap.add_argument("--out", help="default <paths.outputs>/<learning_curve.outputs of the variant>")
+    ap.add_argument("--variant", help="learning_curve.variants.<name> (default: the first run)")
+    ap.add_argument("--compare", help="metrics.csv of an earlier run, for table 7")
     args = ap.parse_args()
     cfg = load_config(_common.ROOT / args.config)
-    lc = cfg["learning_curve"]
-    out = Path(args.out) if args.out else _common.ROOT / cfg["paths"]["outputs"] / "learning_curve"
+    import run_learning_curve
+    lc = run_learning_curve.lc_cfg(cfg, args.variant)
+    out = Path(args.out) if args.out else _common.ROOT / cfg["paths"]["outputs"] / lc.get("outputs", "learning_curve")
     out.mkdir(parents=True, exist_ok=True)
     df, rdf, failed = merge(args.dirs, lc)
     expected = len(lc["folds"]) * len(lc["ks"]) * len(lc["draws"])
     df.to_csv(out / "metrics.csv", index=False)
     timing_table(rdf).to_csv(out / "timing.csv", index=False)
     json.dump(failed, open(out / "failed.json", "w"), indent=2, default=str)
-    write_summary(df, rdf, failed, lc, out / "summary.md", expected)
+    old = None
+    if args.compare:
+        old = pd.read_csv(args.compare, low_memory=False)
+        old = old[old.fold == "all"].assign(fold="all")
+    write_summary(df, rdf, failed, lc, out / "summary.md", expected, old,
+                  f"the earlier run ({Path(args.compare).parent.name})" if args.compare else "")
     if len(df):
         plot(df, lc, out / "learning_curve.png")
         if length_groups(lc):
