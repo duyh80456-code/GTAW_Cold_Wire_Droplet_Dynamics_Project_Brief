@@ -767,3 +767,131 @@ def test_ablation_plan_and_metrics():
     assert same["skill"] == 0.0 and np.isnan(same["coverage80"])
     mean = ra._metrics(y, np.full(200, y.mean()), nan, nan, hold)
     assert abs(mean["r2"]) < 1e-12
+
+
+# ------------------------------------------------------------------------- learning curve
+def _script_module(name):
+    import importlib
+    import sys
+    from droplet.config import ROOT
+    if str(ROOT / "scripts") not in sys.path:
+        sys.path.insert(0, str(ROOT / "scripts"))
+    return importlib.import_module(name)
+
+
+def _lc_cfg():
+    from droplet.config import ROOT, load_config
+    cfg = load_config(ROOT / "configs" / "package12.yaml")
+    return cfg, _script_module("run_learning_curve").lc_cfg(cfg)
+
+
+def test_learning_curve_subsets_are_nested_and_never_hold_a_test_cycle():
+    from droplet.stage3 import learning_curve as LC
+    cfg, lc = _lc_cfg()
+    folds = lc["folds"]
+    every = [s for f in folds.values() for s in f]
+    assert len(every) == len(set(every)) == 12                       # the 4 folds test all 12 once
+    for f, test in folds.items():
+        pool = LC.pool_of(folds, f)
+        assert len(pool) == 9 and not set(pool) & set(test)
+        for r in lc["draws"]:
+            subs = {k: LC.draw_subset(folds, f, r, k) for k in lc["ks"]}
+            vals = {v for _, v in subs.values()}
+            assert len(vals) == 1                                    # one validation cycle per draw
+            for k, (sub, val) in subs.items():
+                assert len(sub) == k and sub[0] == val and not set(sub) & set(test)
+                split = LC.run_split(folds, f, r, k)
+                assert sorted(s for s, v in split.items() if v == LC.TEST) == sorted(test)
+                assert [s for s, v in split.items() if v == LC.VAL] == [val]
+                assert sum(v == LC.TRAIN for v in split.values()) == k - 1
+            ks = sorted(subs)
+            for a, b in zip(ks, ks[1:]):
+                assert subs[b][0][:a] == subs[a][0]                  # nested: 3 in 5 in 7 in 9
+            assert sorted(subs[max(ks)][0]) == sorted(pool)          # k = 9 = the whole pool
+        # the draws differ (seed 100 f + r)
+        assert len({tuple(LC.draw_order(pool, f, r)) for r in lc["draws"]}) == len(lc["draws"])
+    # the two shards split the folds, 24 runs each
+    ra = _script_module("run_learning_curve")
+    jobs = [ra.job_list(lc, s) for s in (0, 1)]
+    assert [len(j) for j in jobs] == [24, 24]
+    assert not {ra.tag(j) for j in jobs[0]} & {ra.tag(j) for j in jobs[1]}
+    queues, load = ra.plan_queues(jobs[0], lc["est_minutes_k9"])
+    assert sum(map(len, queues)) == 24 and abs(load[0] - load[1]) <= lc["est_minutes_k9"]
+
+
+def test_learning_curve_scaler_and_ridge_never_see_the_test_cycles():
+    from droplet.stage3 import learning_curve as LC
+    from droplet.stage3.baselines import RidgeBank
+    from droplet.stage3.train import fit_scalers
+    folds = {1: ["c0", "c1"], 2: ["c2", "c3"], 3: ["c4", "c5"]}
+    split = LC.run_split(folds, 1, 0, 3)
+    lengths = [200, 210, 220, 205, 215, 225]
+    names = [f"c{i}" for i in range(6)]
+
+    def fitted(scale_test):
+        vids = _one_cycle_videos(lengths, {s: split.get(s, 0) for s in names})
+        vids = [v for v in vids if v.name in split]                  # pool cycles outside: absent
+        for v in vids:
+            if split[v.name] == LC.TEST:
+                v.y = v.y * scale_test + 50 * (scale_test != 1)
+        ys, us = fit_scalers(vids)
+        bank = RidgeBank(20, [1, 10], ["area_mm2", "xc_mm"], ["area_mm2", "xc_mm"],
+                         {"smooth_frames": 1}).fit(vids, ys)
+        return ys, us, bank
+
+    ys1, us1, b1 = fitted(1.0)
+    ys2, us2, b2 = fitted(9.0)
+    assert np.allclose(ys1.mean, ys2.mean) and np.allclose(ys1.std, ys2.std)
+    assert np.allclose(us1.mean, us2.mean, equal_nan=True)
+    for key, (w, b) in b1.coef.items():
+        assert np.allclose(w, b2.coef[key][0]) and np.isclose(b, b2.coef[key][1])
+    assert b1.info == b2.info
+
+
+def _fake_shard(root, lc, folds, keys, rng):
+    """Prediction files + done.json like scripts/run_learning_curve.py writes them."""
+    import json
+    from droplet.stage3 import learning_curve as LC
+    Q, H = lc["quantities"], lc["horizons"]
+    for f, k, r in keys:
+        test = folds[f]
+        series = {s: rng.normal(size=(260, len(Q))).cumsum(0) for s in test}
+        preds = {"ssm": {s: series[s][:, None, :, None] + rng.normal(size=(260, len(H), len(Q), 3)) for s in test},
+                 "ridge": {s: series[s][:, None, :] + rng.normal(size=(260, len(H), len(Q))) for s in test},
+                 "hold": {s: np.repeat(series[s][:, None, :], len(H), 1) for s in test}}
+        for m, p in preds.items():
+            np.savez_compressed(root / f"predictions_{f}_{k}_{r}_{m}.npz", **LC.flatten(test, series, p, H, Q))
+        d = root / "runs" / f"f{f}_k{k}_r{r}"
+        d.mkdir(parents=True)
+        json.dump({"fold": f, "k": k, "r": r, "seed": r, "draw_seed": 100 * f + r, "val_cycle": "v",
+                   "train_cycles": ["a", "b"], "current_mix": "130:3", "test_cycles": test,
+                   "train_frames": 500, "train_windows": 40, "val_windows": 9, "epochs": 5,
+                   "shard": int(f > 2), "queue": 0, "gpu": "cpu", "seconds": 60.0,
+                   "ssm_seconds": 50.0, "ridge_seconds": 1.0}, open(d / "done.json", "w"))
+
+
+def test_learning_curve_merge_does_not_depend_on_the_shard_order(tmp_path):
+    mg = _script_module("merge_learning_curve")
+    cfg, lc = _lc_cfg()
+    folds = {1: ["a0", "a1", "a2"], 2: ["b0", "b1", "b2"], 3: ["c0", "c1", "c2"], 4: ["d0", "d1", "d2"]}
+    rng = np.random.default_rng(3)
+    s0, s1 = tmp_path / "shard0", tmp_path / "shard1"
+    s0.mkdir(), s1.mkdir()
+    _fake_shard(s0, lc, folds, [(f, k, r) for f in (1, 2) for k in (3, 9) for r in (0, 1)], rng)
+    _fake_shard(s1, lc, folds, [(f, k, r) for f in (3, 4) for k in (3, 9) for r in (0, 1)], rng)
+    a, ra_, _ = mg.merge([s0, s1], lc)
+    b, rb_, _ = mg.merge([s1, s0], lc)
+    key = ["fold", "k", "r", "model", "cycle", "quantity", "horizon"]
+    a = a.astype({"fold": str}).sort_values(key).reset_index(drop=True)
+    b = b.astype({"fold": str}).sort_values(key).reset_index(drop=True)
+    pd.testing.assert_frame_equal(a, b)
+    pooled = a[(a.fold == "all") & (a.cycle == "all")]
+    assert set(pooled.n_folds) == {4} and len(pooled) == 2 * 2 * 3 * len(lc["quantities"]) * len(lc["horizons"])
+    hold = pooled[pooled.model == "hold"]
+    assert np.allclose(hold.skill, 0.0)                               # hold against itself
+    # only origins with >= min_seen frames seen are scored
+    n_expect = 12 * sum(260 - h - (lc["min_seen"] - 1) for h in lc["horizons"]) / len(lc["horizons"])
+    assert np.allclose(pooled.groupby("horizon").n.first().mean(), n_expect)
+    mg.write_summary(a, ra_, [], lc, tmp_path / "summary.md", 8)
+    mg.plot(a, lc, tmp_path / "lc.png")
+    assert (tmp_path / "lc.png").exists() and "Table 1" in (tmp_path / "summary.md").read_text()

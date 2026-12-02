@@ -203,6 +203,22 @@ frame -> delta, one model per quantity and horizon, penalty chosen on the valida
 main comparison uses only test steps with >= 150 frames seen; 20-99 and 100-149 are reported
 apart, with ridge refitted on N = 20 / 100 frames.
 
+### Learning curve of SSM V0 (`scripts/run_learning_curve.py`, `notebooks/kaggle_package12_learning_curve.ipynb`)
+
+4 folds of 3 test cycles (`learning_curve:` in `configs/package12.yaml`); for every fold, size
+k ∈ {3, 5, 7, 9} and draw r ∈ {0, 1, 2} the 9-cycle pool is shuffled once with seed 100·fold + r,
+the first cycle validates and the first k cycles are the subset (nested in k; `droplet/stage3/
+learning_curve.py`). Each run fits scaler + ridge (N = 150) on its own training cycles and trains
+SSM V0 (config as it is, seed r). The notebook is pushed twice (`SHARD = 0`: folds 1, 2;
+`SHARD = 1`: folds 3, 4), two GPU queues each, and only saves raw predictions:
+
+```bash
+python scripts/run_learning_curve.py plan --shard 0 --out shard0
+CUDA_VISIBLE_DEVICES=0 python scripts/run_learning_curve.py worker --shard 0 --queue 0 --out shard0 &
+CUDA_VISIBLE_DEVICES=1 python scripts/run_learning_curve.py worker --shard 0 --queue 1 --out shard0
+python scripts/merge_learning_curve.py shard0 shard1    # CPU: metrics.csv, summary.md, learning_curve.png, timing.csv
+```
+
 ## Phase 0 results (No 26; heuristic first look, not the transfer detector)
 
 | Check | Result |

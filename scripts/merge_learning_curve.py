@@ -1,0 +1,301 @@
+"""Pool the two shards of the learning curve and score them (CPU, after both notebooks).
+
+    kaggle kernels output <user>/<slug-shard0> -p dl/shard0      (same for shard 1)
+    python scripts/merge_learning_curve.py dl/shard0 dl/shard1 [--out outputs_pk12/learning_curve]
+
+Each argument is a folder that holds (at any depth) the predictions_<fold>_<k>_<r>_<model>.npz
+and runs/f<fold>_k<k>_r<r>/done.json written by scripts/run_learning_curve.py. For every size k
+and draw r the forecasts of the 4 folds (= the 12 test cycles) are pooled and scored per
+quantity and horizon on the origins with >= learning_curve.min_seen frames seen (raw target):
+    R2 = 1 - SSE / SST,   skill = 1 - RMSE / RMSE_hold
+Then mean ± SD over the 3 draws. Writes into --out:
+    metrics.csv   one row per (fold or "all", k, r, model, test cycle or "all", quantity, horizon)
+    summary.md    tables 1 - 3, the gains k 7 -> 9 and 3 -> 9, runs, failures
+    learning_curve.png, timing.csv, failed.json
+The result does not depend on the order of the folders (entries are sorted before pooling).
+"""
+import argparse
+import json
+from pathlib import Path
+
+import _common  # noqa: F401
+import numpy as np
+import pandas as pd
+
+from droplet.config import load_config
+from droplet.stage3 import learning_curve as LC
+
+MODELS = ("ssm", "ridge", "hold")
+SHORT = {"area_mm2": "area", "xc_mm": "xc", "yc_mm": "yc", "aspect": "aspect"}
+
+
+def find_runs(dirs):
+    """{(fold, k, r): done.json dict + 'pred': {model: path}} and the failures without done.json."""
+    runs, failed, seen_at = {}, [], {}
+    for d in dirs:
+        for f in sorted(Path(d).rglob("runs/f*_k*_r*/done.json")):
+            info = json.load(open(f))
+            key = (int(info["fold"]), int(info["k"]), int(info["r"]))
+            if key in runs:
+                raise SystemExit(f"run {key} in two places: {seen_at[key]} and {f}")
+            pred = {}
+            for m in MODELS:
+                hits = sorted(Path(d).rglob(f"predictions_{key[0]}_{key[1]}_{key[2]}_{m}.npz"))
+                if len(hits) != 1:
+                    raise SystemExit(f"run {key}: {len(hits)} files for model {m} under {d}")
+                pred[m] = hits[0]
+            runs[key], seen_at[key] = {**info, "pred": pred}, f
+        for f in sorted(Path(d).rglob("runs/f*_k*_r*/failed.json")):
+            if not (f.parent / "done.json").exists():
+                failed.append(json.load(open(f)))
+    return runs, failed
+
+
+def load_pred(path, min_seen):
+    a = dict(np.load(path))
+    keep = a["seen"] >= min_seen
+    return {k: v[keep] for k, v in a.items()}
+
+
+def merge(dirs, lc):
+    """(metrics DataFrame, runs DataFrame, failures) from the shard folders."""
+    Q, H, ms = lc["quantities"], lc["horizons"], int(lc["min_seen"])
+    runs, failed = find_runs(dirs)
+    rows, run_rows = [], []
+    for key in sorted(runs):
+        info = runs[key]
+        run_rows.append({"fold": key[0], "k": key[1], "r": key[2], "seed": info["seed"],
+                         "draw_seed": info["draw_seed"], "val_cycle": info["val_cycle"],
+                         "train_cycles": ";".join(info["train_cycles"]),
+                         "current_mix": info["current_mix"], "test_cycles": ";".join(info["test_cycles"]),
+                         "train_frames": info["train_frames"], "train_windows": info["train_windows"],
+                         "val_windows": info["val_windows"], "epochs": info["epochs"],
+                         "shard": info["shard"], "queue": info["queue"], "gpu": info["gpu"],
+                         "minutes": info["seconds"] / 60, "ssm_minutes": info["ssm_seconds"] / 60,
+                         "ridge_seconds": info["ridge_seconds"]})
+    rdf = pd.DataFrame(run_rows)
+    cache = {}
+
+    def pred(key, m):
+        if (key, m) not in cache:
+            cache[(key, m)] = load_pred(runs[key]["pred"][m], ms)
+        return cache[(key, m)]
+
+    sizes = sorted({k for _, k, _ in runs})
+    draws = sorted({r for _, _, r in runs})
+    for k in sizes:
+        for r in draws:
+            keys = sorted(key for key in runs if key[1] == k and key[2] == r)
+            if not keys:
+                continue
+            sub = rdf[(rdf.k == k) & (rdf.r == r)].sort_values("fold")
+            pooled_info = {
+                "train_cycles": " | ".join(f"f{f}: {t}" for f, t in zip(sub.fold, sub.train_cycles)),
+                "val_cycle": " | ".join(f"f{f}: {v}" for f, v in zip(sub.fold, sub.val_cycle)),
+                "current_mix": " | ".join(f"f{f}: {c}" for f, c in zip(sub.fold, sub.current_mix)),
+                "train_frames": int(sub.train_frames.sum()), "train_windows": int(sub.train_windows.sum()),
+                "n_folds": len(keys)}
+            hold = LC.sort_entries(LC.concat([pred(key, "hold") for key in keys]))
+            for m in MODELS:
+                p = LC.sort_entries(LC.concat([pred(key, m) for key in keys]))
+                if not LC.same_entries(p, hold):
+                    raise SystemExit(f"k {k} r {r} {m}: entries differ from hold")
+                for q in Q:
+                    for h in H:
+                        sel = (p["quantity"] == q) & (p["horizon"] == h)
+                        rows.append({"fold": "all", "k": k, "r": r, **pooled_info, "model": m,
+                                     "cycle": "all", "quantity": q, "horizon": h,
+                                     **LC.r2_skill(p["y_true"][sel], p["y_pred"][sel], hold["y_pred"][sel])})
+            for key in keys:                       # per test cycle
+                info = runs[key]
+                ph = pred(key, "hold")
+                for m in MODELS:
+                    p = pred(key, m)
+                    for cy in sorted(set(p["cycle"])):
+                        for q in Q:
+                            for h in H:
+                                sel = (p["cycle"] == cy) & (p["quantity"] == q) & (p["horizon"] == h)
+                                rows.append({"fold": key[0], "k": k, "r": r,
+                                             "train_cycles": ";".join(info["train_cycles"]),
+                                             "val_cycle": info["val_cycle"], "current_mix": info["current_mix"],
+                                             "train_frames": info["train_frames"],
+                                             "train_windows": info["train_windows"], "n_folds": 1,
+                                             "model": m, "cycle": cy, "quantity": q, "horizon": h,
+                                             **LC.r2_skill(p["y_true"][sel], p["y_pred"][sel], ph["y_pred"][sel])})
+    return pd.DataFrame(rows), rdf, failed
+
+
+# ---------------------------------------------------------------------------------- summary
+def _pm(x):
+    x = pd.Series(x, dtype=float).dropna()
+    if x.empty:
+        return "n/a"
+    return f"{x.mean():.3f}" if len(x) == 1 else f"{x.mean():.3f} ± {x.std(ddof=1):.3f}"
+
+
+def cell_mean(df, metric="r2"):
+    """Mean over quantities x horizons, per (model, k, r) of the pooled rows."""
+    a = df[(df.fold == "all") & (df.cycle == "all")]
+    return a.groupby(["model", "k", "r"])[metric].mean().reset_index()
+
+
+def paired(cm, m1, m2, metric="r2"):
+    """Per draw m1 - m2 (same k, r)."""
+    a = cm[cm.model == m1].set_index(["k", "r"])[metric]
+    b = cm[cm.model == m2].set_index(["k", "r"])[metric]
+    return (a - b).dropna().reset_index()
+
+
+def gain(cm, m, k_from, k_to, metric="r2"):
+    a = cm[(cm.model == m) & (cm.k == k_to)].set_index("r")[metric]
+    b = cm[(cm.model == m) & (cm.k == k_from)].set_index("r")[metric]
+    return (a - b).dropna()
+
+
+def write_summary(df, rdf, failed, lc, path, expected):
+    Q, H = lc["quantities"], lc["horizons"]
+    ks = sorted(df.k.unique()) if len(df) else []
+    out = ["# Learning curve — SSM V0 vs ridge vs hold (package12, 12 test cycles)", "",
+           f"4 folds × k ∈ {lc['ks']} × draws {lc['draws']}; each fold keeps 3 test cycles, the "
+           "other 9 are its pool. For each (k, r) the forecasts of the 4 folds are pooled (12 test "
+           f"cycles), raw target, origins with ≥ {lc['min_seen']} frames seen. "
+           "R² = 1 − SSE/SST; skill = 1 − RMSE/RMSE_hold. Cells: mean ± SD over the draws r. "
+           "k cycles = k − 1 training cycles + 1 validation cycle (early stopping, ridge penalty). "
+           f"Ridge: N = {lc['ridge_N']} frames, delta target, one model per quantity × horizon.",
+           "", f"Runs found: {len(rdf)} of {expected}."
+           + ("" if len(rdf) == expected else " **Pooled scores of incomplete (k, r) use fewer folds: see n_folds in metrics.csv.**"), ""]
+    if len(df):
+        cm = cell_mean(df, "r2")
+        cs = cell_mean(df, "skill")
+        d_r2 = paired(cm, "ssm", "ridge")
+        d_sk = paired(cs, "ssm", "ridge")
+        out += ["## Table 1: R² averaged over the 16 cells (4 quantities × horizons "
+                + "/".join(map(str, H)) + ")", "",
+                "| k | SSM | ridge | hold | SSM − ridge | skill SSM | skill ridge | SSM − ridge (skill) |",
+                "|---|---|---|---|---|---|---|---|"]
+        for k in ks:
+            out.append(f"| {k} | {_pm(cm[(cm.model == 'ssm') & (cm.k == k)].r2)} | "
+                       f"{_pm(cm[(cm.model == 'ridge') & (cm.k == k)].r2)} | "
+                       f"{_pm(cm[(cm.model == 'hold') & (cm.k == k)].r2)} | "
+                       f"{_pm(d_r2[d_r2.k == k].r2)} | {_pm(cs[(cs.model == 'ssm') & (cs.k == k)].skill)} | "
+                       f"{_pm(cs[(cs.model == 'ridge') & (cs.k == k)].skill)} | {_pm(d_sk[d_sk.k == k].skill)} |")
+        out.append("")
+        gl = []
+        for m, lab in (("ssm", "SSM"), ("ridge", "ridge")):
+            a, b = gain(cm, m, 7, 9), gain(cm, m, 3, 9)
+            gl.append(f"{lab}: k 7 → 9 {_pm(a)}, k 3 → 9 {_pm(b)}")
+        out += ["Gain in the 16-cell mean R² (paired by draw r, mean ± SD over r): " + "; ".join(gl) + ".", ""]
+        a = df[(df.fold == "all") & (df.cycle == "all")]
+        for h in (10, 20):
+            if h not in H:
+                continue
+            out += [f"## Table 2: R² per quantity, horizon {h} frames", "",
+                    "| k | " + " | ".join(f"{m} {SHORT.get(q, q)}" for q in Q for m in ("SSM", "ridge")) + " |",
+                    "|" + "---|" * (1 + 2 * len(Q))]
+            for k in ks:
+                cells = []
+                for q in Q:
+                    for m in ("ssm", "ridge"):
+                        cells.append(_pm(a[(a.model == m) & (a.k == k) & (a.quantity == q) & (a.horizon == h)].r2))
+                out.append(f"| {k} | " + " | ".join(cells) + " |")
+            hl = [f"{SHORT.get(q, q)} {_pm(a[(a.model == 'hold') & (a.quantity == q) & (a.horizon == h)].r2)}" for q in Q]
+            out += ["", f"hold, horizon {h}: " + ", ".join(hl), ""]
+        pc = df[(df.fold != "all") & (df.model == "ssm")]
+        if len(pc):
+            per = pc.groupby(["cycle", "fold", "k", "r"])["r2"].mean().reset_index()
+            out += ["## Table 3: R² per test cycle, SSM (mean over the 16 cells; ± over draws)", "",
+                    "| test cycle | fold | " + " | ".join(f"k = {k}" for k in ks) + " |",
+                    "|---|---|" + "---|" * len(ks)]
+            for (cy, f), g in per.groupby(["cycle", "fold"]):
+                out.append(f"| {cy} | {f} | " + " | ".join(_pm(g[g.k == k].r2) for k in ks) + " |")
+            out.append("")
+            pr = df[(df.fold != "all") & (df.model == "ridge")].groupby(["cycle", "fold", "k", "r"])["r2"].mean().reset_index()
+            out += ["Same for ridge:", "", "| test cycle | fold | " + " | ".join(f"k = {k}" for k in ks) + " |",
+                    "|---|---|" + "---|" * len(ks)]
+            for (cy, f), g in pr.groupby(["cycle", "fold"]):
+                out.append(f"| {cy} | {f} | " + " | ".join(_pm(g[g.k == k].r2) for k in ks) + " |")
+            out.append("")
+    if len(rdf):
+        out += ["## Runs", "", "| fold | k | r | validation | training cycles | currents (A: cycles, subset) "
+                "| train frames | train windows | epochs | minutes |", "|---|---|---|---|---|---|---|---|---|---|"]
+        for _, x in rdf.sort_values(["fold", "r", "k"]).iterrows():
+            out.append(f"| {x.fold} | {x.k} | {x.r} | {x.val_cycle} | {x.train_cycles.replace('pk12_', '')} "
+                       f"| {x.current_mix} | {x.train_frames} | {x.train_windows} | {x.epochs} | {x.minutes:.1f} |")
+        out += ["", "## Time", "", "| shard | queue | GPU | runs | minutes |", "|---|---|---|---|---|"]
+        for (s, q, g), x in rdf.groupby(["shard", "queue", "gpu"]):
+            out.append(f"| {s} | {q} | {g} | {len(x)} | {x.minutes.sum():.1f} |")
+        out.append("")
+    out += ["## Failed runs", "", "none" if not failed else "\n".join(
+        f"- fold {f['fold']} k {f['k']} r {f['r']} (shard {f.get('shard')}): {f['error']}" for f in failed), ""]
+    Path(path).write_text("\n".join(out))
+
+
+def plot(df, lc, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    cm = cell_mean(df)
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.2))
+    for m, c, lab in (("ssm", "tab:blue", "SSM V0"), ("ridge", "tab:orange", "ridge")):
+        g = cm[cm.model == m].groupby("k")["r2"]
+        mu, sd = g.mean(), g.std(ddof=1).fillna(0)
+        a1.plot(mu.index, mu.values, "o-", color=c, label=lab)
+        a1.fill_between(mu.index, mu - sd, mu + sd, color=c, alpha=0.2, lw=0)
+    hv = cm[cm.model == "hold"].r2.mean()
+    a1.axhline(hv, color="0.4", ls="--", lw=1, label=f"hold ({hv:.2f})")
+    a1.set_xlabel("k (cycles drawn; k − 1 train + 1 validation)")
+    a1.set_ylabel("R², mean of 16 cells")
+    a1.set_title("12 test cycles pooled, ≥ %d frames seen" % lc["min_seen"], fontsize=9)
+    a1.set_xticks(sorted(cm.k.unique()))
+    a1.legend(fontsize=8)
+    a = df[(df.fold == "all") & (df.cycle == "all") & (df.model == "ssm") & (df.horizon == 20)]
+    for q, c in zip(lc["quantities"], ("tab:blue", "tab:green", "tab:red", "tab:purple")):
+        g = a[a.quantity == q].groupby("k")["r2"]
+        mu, sd = g.mean(), g.std(ddof=1).fillna(0)
+        a2.plot(mu.index, mu.values, "o-", color=c, label=SHORT.get(q, q))
+        a2.fill_between(mu.index, mu - sd, mu + sd, color=c, alpha=0.15, lw=0)
+    a2.set_xlabel("k")
+    a2.set_ylabel("R², horizon 20 frames")
+    a2.set_title("SSM V0, horizon 20 frames", fontsize=9)
+    a2.set_xticks(sorted(cm.k.unique()))
+    a2.legend(fontsize=8)
+    for ax in (a1, a2):
+        ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+
+
+def timing_table(rdf):
+    if rdf.empty:
+        return rdf
+    t = rdf[["shard", "queue", "gpu", "fold", "k", "r", "epochs", "train_windows", "minutes",
+             "ssm_minutes", "ridge_seconds"]].copy()
+    t.insert(0, "kind", "run")
+    tot = t.groupby(["shard", "queue", "gpu"], as_index=False)["minutes"].sum()
+    tot["kind"] = "total_per_gpu"
+    return pd.concat([t, tot], ignore_index=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("dirs", nargs="+", help="output folders of the shards")
+    ap.add_argument("--config", default="configs/package12.yaml")
+    ap.add_argument("--out", help="default <paths.outputs>/learning_curve")
+    args = ap.parse_args()
+    cfg = load_config(_common.ROOT / args.config)
+    lc = cfg["learning_curve"]
+    out = Path(args.out) if args.out else _common.ROOT / cfg["paths"]["outputs"] / "learning_curve"
+    out.mkdir(parents=True, exist_ok=True)
+    df, rdf, failed = merge(args.dirs, lc)
+    expected = len(lc["folds"]) * len(lc["ks"]) * len(lc["draws"])
+    df.to_csv(out / "metrics.csv", index=False)
+    timing_table(rdf).to_csv(out / "timing.csv", index=False)
+    json.dump(failed, open(out / "failed.json", "w"), indent=2, default=str)
+    write_summary(df, rdf, failed, lc, out / "summary.md", expected)
+    if len(df):
+        plot(df, lc, out / "learning_curve.png")
+    print((out / "summary.md").read_text())
+
+
+if __name__ == "__main__":
+    main()
