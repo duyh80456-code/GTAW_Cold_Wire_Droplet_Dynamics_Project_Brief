@@ -168,7 +168,7 @@ def write_summary(df, rdf, failed, lc, path, expected):
         cm = cell_mean(df, "r2")
         cs = cell_mean(df, "skill")
         d_r2 = paired(cm, "ssm", "ridge")
-        d_sk = paired(cs, "ssm", "ridge")
+        d_sk = paired(cs, "ssm", "ridge", "skill")
         out += ["## Table 1: R² averaged over the 16 cells (4 quantities × horizons "
                 + "/".join(map(str, H)) + ")", "",
                 "| k | SSM | ridge | hold | SSM − ridge | skill SSM | skill ridge | SSM − ridge (skill) |",
