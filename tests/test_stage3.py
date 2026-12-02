@@ -874,6 +874,7 @@ def test_learning_curve_merge_does_not_depend_on_the_shard_order(tmp_path):
     mg = _script_module("merge_learning_curve")
     cfg, lc = _lc_cfg()
     folds = {1: ["a0", "a1", "a2"], 2: ["b0", "b1", "b2"], 3: ["c0", "c1", "c2"], 4: ["d0", "d1", "d2"]}
+    lc = {**lc, "length_groups": {"long": folds[1] + folds[3] + ["b0"], "short": ["b1", "b2"] + folds[4]}}
     rng = np.random.default_rng(3)
     s0, s1 = tmp_path / "shard0", tmp_path / "shard1"
     s0.mkdir(), s1.mkdir()
@@ -885,7 +886,13 @@ def test_learning_curve_merge_does_not_depend_on_the_shard_order(tmp_path):
     a = a.astype({"fold": str}).sort_values(key).reset_index(drop=True)
     b = b.astype({"fold": str}).sort_values(key).reset_index(drop=True)
     pd.testing.assert_frame_equal(a, b)
-    pooled = a[(a.fold == "all") & (a.cycle == "all")]
+    grp = a[(a.fold == "all") & (a.cycle == "all") & (a.group != "all")]
+    assert set(grp.group) == {"long", "short"}
+    n_g = grp[grp.model == "hold"].groupby(["group", "k", "r", "quantity", "horizon"]).n.sum()
+    n_all = a[(a.fold == "all") & (a.cycle == "all") & (a.group == "all") & (a.model == "hold")
+              ].groupby(["k", "r", "quantity", "horizon"]).n.sum()
+    assert (n_g.groupby(["k", "r", "quantity", "horizon"]).sum() == n_all).all()   # groups split the 12
+    pooled = a[(a.fold == "all") & (a.cycle == "all") & (a.group == "all")]
     assert set(pooled.n_folds) == {4} and len(pooled) == 2 * 2 * 3 * len(lc["quantities"]) * len(lc["horizons"])
     hold = pooled[pooled.model == "hold"]
     assert np.allclose(hold.skill, 0.0)                               # hold against itself
@@ -894,4 +901,6 @@ def test_learning_curve_merge_does_not_depend_on_the_shard_order(tmp_path):
     assert np.allclose(pooled.groupby("horizon").n.first().mean(), n_expect)
     mg.write_summary(a, ra_, [], lc, tmp_path / "summary.md", 8)
     mg.plot(a, lc, tmp_path / "lc.png")
-    assert (tmp_path / "lc.png").exists() and "Table 1" in (tmp_path / "summary.md").read_text()
+    mg.plot_by_length(a, lc, tmp_path / "lc_len.png")
+    txt = (tmp_path / "summary.md").read_text()
+    assert (tmp_path / "lc_len.png").exists() and "Table 1" in txt and "Table 4" in txt and "Table 5" in txt

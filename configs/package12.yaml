@@ -98,6 +98,11 @@ learning_curve:
   quantities: [area_mm2, xc_mm, yc_mm, aspect]
   horizons: [1, 10, 20, 40]            # frames; all are heads of the V0 model (horizons_frames)
   min_seen: 150                        # scored origins: frames seen t + 1 >= 150
+  # test cycles grouped by length (merge_learning_curve.py: pooled scores per group, besides
+  # the pooled score of all 12 cycles)
+  length_groups:
+    long: [pk12_A130_C0, pk12_A230N_C2, pk12_A130_C2, pk12_H2_C3, pk12_A180_C1, pk12_A180_C3, pk12_H2_C2]
+    short: [pk12_A230N_C1, pk12_A180_C2, pk12_A180_C0, pk12_H2_C1, pk12_A130_C1]
   ridge_N: 150
   # minutes of one V0 SSM run with 8 training cycles (ablation timing.csv, mean of 3 seeds);
   # a run with k cycles is estimated at this * k / 9 (only used to balance the two GPU queues)
