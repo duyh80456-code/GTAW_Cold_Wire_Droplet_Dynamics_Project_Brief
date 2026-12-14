@@ -207,10 +207,30 @@ class ControlResidualBlock(nn.Module):
         return x + out, cache
 
 
+class LinearBranch(nn.Module):
+    """model.linear_branch = N: for every column d and head h, a linear map of the last N
+    standardised inputs of that column (DLinear "individual"): off[b, t, h, d] =
+    sum_k W[d, k, h] x[b, t - k, d] + c[h, d]. Causal (frames before the window start count as 0,
+    as missing inputs do). Zero-initialised: the model starts as the plain SSM."""
+
+    def __init__(self, n_desc: int, n_heads: int, N: int):
+        super().__init__()
+        self.N = int(N)
+        self.W = nn.Parameter(torch.zeros(n_desc, self.N, n_heads))
+        self.c = nn.Parameter(torch.zeros(n_heads, n_desc))
+
+    def forward(self, x):                                              # x (B, L, D)
+        z = F.pad(x, (0, 0, self.N - 1, 0))                             # (B, L + N - 1, D)
+        win = z.unfold(1, self.N, 1)                                    # (B, L, D, N), oldest first
+        win = torch.flip(win, [-1])                                     # k = 0 is frame t
+        return torch.einsum("bldk,dkh->blhd", win, self.W) + self.c
+
+
 class PhysicsSSM(nn.Module):
     def __init__(self, n_desc: int, n_ctrl: int, horizons, quantiles, d_model: int = 128,
                  n_layers: int = 4, d_state: int = 16, use_cuda: bool = False,
-                 dropout: float = 0.0, osc: bool = False, osc_periods=(20.0, 100.0)):
+                 dropout: float = 0.0, osc: bool = False, osc_periods=(20.0, 100.0),
+                 linear_branch: int = 0):
         super().__init__()
         cfg = MambaConfig(d_model=d_model, n_layers=n_layers, d_state=d_state, use_cuda=False)
         self.inp = nn.Linear(2 * n_desc + n_ctrl, d_model)
@@ -220,6 +240,8 @@ class PhysicsSSM(nn.Module):
         self.heads = Heads(d_model, n_desc, horizons, quantiles)
         # model.dropout: after every block (no module at all when 0 -> unchanged default model)
         self.drop = nn.Dropout(dropout) if dropout > 0 else None
+        # model.linear_branch: no module at all when 0 -> unchanged default model
+        self.lin = LinearBranch(n_desc, len(horizons), linear_branch) if linear_branch else None
 
     def _after_block(self, h):
         return self.drop(h) if self.drop is not None else h
@@ -235,6 +257,8 @@ class PhysicsSSM(nn.Module):
                 h = blk(h, u)
             h = self._after_block(h)
         out = self.heads(self.norm(h))
+        if self.lin is not None:
+            out["q"] = out["q"] + self.lin(x * xmask).unsqueeze(-1)       # shifts every quantile
         if return_states:
             out["states"] = states
         return out
@@ -261,6 +285,8 @@ class PhysicsSSM(nn.Module):
     def step(self, x_t, xmask_t, u_t, caches):
         """One frame: x_t, xmask_t (B, D), u_t (B, U) -> outputs with L = 1, new caches.
         Constant cost per frame (the deployment mode)."""
+        if self.lin is not None:
+            raise NotImplementedError("linear_branch needs the window forward(), not step()")
         h = self.inp(torch.cat([x_t, xmask_t, u_t], -1))
         new = []
         for blk, c in zip(self.blocks, caches):
@@ -322,7 +348,10 @@ def build_model(kind: str, n_desc: int, n_ctrl: int, mcfg: Dict) -> nn.Module:
         return PhysicsSSM(n_desc, n_ctrl, hz, qs, mcfg.get("d_model", 128),
                           mcfg.get("n_layers", 4), mcfg.get("d_state", 16),
                           dropout=float(o["dropout"]), osc=o["osc_states"],
-                          osc_periods=tuple(o["osc_period_frames"]))
+                          osc_periods=tuple(o["osc_period_frames"]),
+                          linear_branch=o["linear_branch"])
+    if o["linear_branch"]:
+        raise ValueError("model.linear_branch is an option of the SSM (kind 'ssm') only")
     if o["osc_states"]:
         raise ValueError("model.osc_states is an option of the SSM blocks (kind 'ssm') only")
     if kind == "lstm":

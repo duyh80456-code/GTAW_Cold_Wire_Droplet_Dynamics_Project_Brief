@@ -73,12 +73,18 @@ class VideoSeries:
     phys: Dict[str, float] = field(default_factory=dict)
     # names of the columns of y: the 12 descriptors, then optional extra columns (shape PCs)
     cols: List[str] = field(default_factory=lambda: list(STATE_COLS))
+    # residual mode (scripts/run_experiments.py, ridge residual): (N, len(model horizons), D)
+    # standardised offsets; the targets are y(t + h) - base[t, h] and the forecast adds base back.
+    # None = the plain forecast. Must be finite (0 = no offset).
+    base: Optional[np.ndarray] = None
 
     def with_columns(self, names: Sequence[str], values: np.ndarray) -> "VideoSeries":
         """A copy with extra columns appended to y (e.g. the shape PCA coefficients)."""
         values = np.asarray(values, float).reshape(len(self.y), -1)
         if values.shape[1] != len(names):
             raise ValueError(f"{len(names)} names for {values.shape[1]} columns")
+        if self.base is not None:
+            raise ValueError("add the extra columns before the residual base")
         return VideoSeries(self.name, np.concatenate([self.y, values], 1), self.u, self.transfer,
                            self.q_transfer, self.pendant, self.split, self.cycle, dict(self.phys),
                            list(self.cols) + list(names))
@@ -233,6 +239,10 @@ def series_arrays(v: VideoSeries, ys: Scaler, us: Scaler, H: Sequence[int], tmas
         fut[: n - h, j] = tz[h:]
     if opts.get("target_mode", "absolute") == "delta":
         fut = fut - xz[:, None, :]
+    if v.base is not None:                     # residual mode: target = y(t + h) - base[t, h]
+        if v.base.shape != fut.shape or not np.isfinite(v.base).all():
+            raise ValueError(f"{v.name}: base {v.base.shape} must be finite, shape {fut.shape}")
+        fut = fut - v.base
     ttt, cens = time_to_next(v.transfer)
     return {
         "x": np.nan_to_num(xz).astype(np.float32),

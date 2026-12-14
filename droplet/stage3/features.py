@@ -14,6 +14,13 @@ dataset, the model and the training loop are exactly the ones of the plain windo
                                        auxiliary targets (loss weight shape_weight)
     forecast_mode   direct | rollout   rollout: one-frame-ahead delta, run on its own median
     osc_states      False | True       complex (oscillating) state matrix in every SSM block
+    input_noise     0.0 | sigma        training only: Gaussian noise (standardised units) added to
+                                       the measured inputs of every batch (not at evaluation)
+    linear_branch   0 | N              SSM only: per-column linear map of the last N inputs added
+                                       to every quantile of every head (DLinear-style skip path,
+                                       zero-initialised, so the model starts as the plain SSM)
+    The ridge residual mode (forecast = ridge + SSM) is not an option of this table: it is the
+    per-series `base` array of dataset.VideoSeries (scripts/run_experiments.py).
 """
 from __future__ import annotations
 
@@ -30,6 +37,8 @@ OPTION_DEFAULTS = dict(
     unroll_steps=10,         # forecast_mode rollout: steps unrolled on the model's own median
     unroll_every=5,          # ... from every 5th frame of the cycle
     osc_period_frames=(20.0, 100.0),
+    input_noise=0.0,
+    linear_branch=0,
 )
 CHOICES = dict(target_mode=("absolute", "delta"), sequence_mode=("window", "cycle"),
                forecast_mode=("direct", "rollout"))
@@ -44,6 +53,10 @@ def options(mcfg: Dict) -> Dict:
     o["smooth_frames"] = int(o["smooth_frames"] or 1)
     o["shape_latent"] = int(o["shape_latent"] or 0)
     o["osc_states"] = bool(o["osc_states"])
+    o["input_noise"] = float(o["input_noise"] or 0.0)
+    o["linear_branch"] = int(o["linear_branch"] or 0)
+    if o["linear_branch"] and o["sequence_mode"] != "window":
+        raise ValueError("linear_branch is implemented for sequence_mode window only")
     if o["forecast_mode"] == "rollout" and o["sequence_mode"] != "cycle":
         raise ValueError("forecast_mode rollout is implemented for sequence_mode cycle only")
     return o

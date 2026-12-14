@@ -123,3 +123,32 @@ learning_curve:
               monitor_steps: [200, 400, 600, 800]}
       est_minutes_per_run: 6.0           # same number of steps for every k
       outputs: learning_curve_fixed
+
+# Experiment wave (scripts/run_experiments.py on Kaggle: 14 notebooks x 2 GPUs = 28 queues;
+# scripts/merge_experiments.py afterwards). Training rule of learning_curve.variants.<base_variant>
+# (800 fixed steps, last weights; ridge penalty by leaving one training cycle out), the draws of
+# the learning curve at k = 9. Scores: the metrics of the two original papers (accuracy =
+# 1 - RMSE / range, Pearson correlation) next to R2, always with hold and ridge.
+experiments:
+  base_variant: fixed
+  k: 9
+  draws: [0, 1, 2]
+  n_queues: 28
+  # rough minutes per job on one T4 (only used to balance the queues)
+  est_minutes: {default: 6, residual: 8, hist300: 10, hist600: 18, V2: 8, V3: 8, V4: 25, V5: 45,
+                random73: 7, loco_current: 6}
+  list:
+    v0:           {}                                    # SSM V0 re-run in this pipeline (reference)
+    residual:     {mode: residual}                      # B1: forecast = ridge + SSM(residual)
+    linbranch:    {model: {linear_branch: 100}}         # B2: DLinear-style skip path in the SSM
+    noise:        {model: {input_noise: 0.05}}          # B6: input noise during training
+    hist50:       {model: {history: 50}, ridge_N: 50}   # B3: history length (SSM window, ridge lags)
+    hist300:      {model: {history: 300}, ridge_N: 300}
+    hist600:      {model: {history: 600}, ridge_N: 600}
+    V1:           {ablation_step: V1}                   # B7: ablation steps with the fixed rule
+    V2:           {ablation_step: V2}
+    V3:           {ablation_step: V3}
+    V4:           {ablation_step: V4}
+    V5:           {ablation_step: V5}
+    random73:     {protocol: random_blocks, test_frac: 0.3, block: 50}   # C1
+    loco_current: {protocol: leave_one_current}         # C2

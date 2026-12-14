@@ -982,3 +982,59 @@ def test_fixed_steps_training_keeps_the_last_step(synthetic_videos, tmp_path):
     saved = torch.load(res["checkpoint"], map_location="cpu")["state_dict"]
     for k, v in r["model"].state_dict().items():
         assert torch.equal(v.cpu(), saved[k])
+
+
+# ------------------------------------------------------------- experiment wave options
+def test_linear_branch_starts_as_the_plain_ssm():
+    cfg = dict(horizons_frames=[0, 1, 10], quantiles=[0.1, 0.5, 0.9], d_model=16, n_layers=1, d_state=4)
+    torch.manual_seed(0)
+    a = build_model("ssm", 6, 4, cfg)
+    torch.manual_seed(0)
+    b = build_model("ssm", 6, 4, {**cfg, "linear_branch": 20})
+    x, m, u = torch.randn(2, 30, 6), torch.ones(2, 30, 6), torch.zeros(2, 30, 4)
+    assert torch.allclose(a(x, m, u)["q"], b(x, m, u)["q"])          # zero-initialised branch
+    with torch.no_grad():
+        b.lin.W[0, 0, 1] = 1.0                                         # column 0, k = 0 (frame t), head 1
+    d = b(x, m, u)["q"] - a(x, m, u)["q"]
+    assert torch.allclose(d[:, :, 1, 0, 1], x[:, :, 0], atol=1e-5)     # offset = x(t) of column 0
+    assert torch.allclose(d[:, :, 0], torch.zeros_like(d[:, :, 0]))
+    # causal: frame t never sees t + 1
+    x2 = x.clone(); x2[:, 20:] += 5.0
+    assert torch.allclose(b(x2, m, u)["q"][:, :20], b(x, m, u)["q"][:, :20], atol=1e-5)
+
+
+def test_input_noise_only_in_training(synthetic_videos):
+    from droplet.stage3.train import _step_losses
+    b, _ = _batch(synthetic_videos[1])
+    cfg = {**MCFG, "input_noise": 0.5}
+    m = build_model("ssm", len(STATE_COLS), b["u"].shape[-1], cfg)
+    m.eval()
+    l1 = _step_losses(m, b, cfg, None, False)[1]["total"]
+    l2 = _step_losses(m, b, cfg, None, False)[1]["total"]
+    assert torch.allclose(l1, l2)                                      # eval: no noise
+    m.train()
+    torch.manual_seed(1)
+    l3 = _step_losses(m, b, cfg, None, False)[1]["total"]
+    assert not torch.allclose(l1, l3)
+
+
+def test_residual_base_shifts_targets_and_forecast(synthetic_videos):
+    import copy
+    from droplet.stage3.dataset import series_arrays, target_mask
+    from droplet.stage3.train import fit_scalers, forecast_origins
+    v = copy.deepcopy(synthetic_videos[1][0])
+    ys, us = fit_scalers([v])
+    H = MCFG["horizons_frames"]
+    a0 = series_arrays(v, ys, us, H, target_mask())
+    v.base = np.full((len(v.y), len(H), len(v.cols)), 0.25, np.float32)
+    a1 = series_arrays(v, ys, us, H, target_mask())
+    ok = a0["fut_mask"] > 0
+    assert np.allclose((a0["fut"] - a1["fut"])[ok], 0.25)
+    m = build_model("ssm", len(v.cols), a0["u"].shape[-1], MCFG)
+    q = ["area_mm2"]
+    f1 = forecast_origins(m, v, ys, us, MCFG, [1], q)
+    v.base = None
+    f0 = forecast_origins(m, v, ys, us, MCFG, [1], q)
+    c = v.cols.index("area_mm2")
+    d = (f1 - f0)[np.isfinite(f0)]
+    assert np.allclose(d, 0.25 * ys.std[c], rtol=1e-4)

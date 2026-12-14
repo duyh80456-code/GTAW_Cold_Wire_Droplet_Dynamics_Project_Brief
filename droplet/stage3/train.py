@@ -155,6 +155,9 @@ def unroll_loss(model, b, out, mcfg, weights: torch.Tensor) -> torch.Tensor:
 def _step_losses(model, b, mcfg, phys: Optional[PhysicsLoss], use_physics: bool,
                  weights: Optional[torch.Tensor] = None):
     b = _to(b, _device(model))
+    sigma = options(mcfg)["input_noise"]
+    if sigma > 0 and model.training:          # model.input_noise: training batches only
+        b = {**b, "x": b["x"] + sigma * torch.randn_like(b["x"]) * b["xmask"]}
     rollout_mode = weights is not None and options(mcfg)["forecast_mode"] == "rollout"
     if rollout_mode:
         out = model(b["x"], b["xmask"], b["u"], return_states=True)
@@ -566,10 +569,13 @@ def forecast_origins(model, v: VideoSeries, ys: Scaler, us: Scaler, mcfg: Dict,
             e = ends[i:i + chunk]
             idx = torch.as_tensor(e[:, None] - L + 1 + np.arange(L)[None, :], device=dev)
             qz[e] = model(x[idx], xm[idx], u[idx])["q"][:, -1].cpu().numpy()
+    base = getattr(v, "base", None)
     for j, h in enumerate(horizons):
         if h not in mh:
             raise ValueError(f"horizon {h} is not a head of the model ({mh})")
         z = qz[:, mh.index(h)][:, ci]                                   # (n, C, Q)
+        if base is not None:                                            # residual mode: + base
+            z = z + base[:, mh.index(h)][:, ci][..., None]
         if delta:
             z = z + xz[:, ci][..., None]                                # NaN where x(t) is missing
         ok = np.arange(n) + h < n
