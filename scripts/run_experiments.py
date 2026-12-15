@@ -18,6 +18,8 @@ Experiment keys (all optional):
                     ridge offset is OUT OF FOLD (ridge fitted on the other training cycles), on the
                     test cycles the ridge of all training cycles; where the ridge cannot forecast
                     (t < N - 1) the offset is the last value y(t).
+    robust: true    also save detachment logits / time-to-transfer (aux_<tag>.npz) and, for every
+                    sigma of `noise_test`, forecasts from noisy test inputs (*_n<sigma>.npz)
 
     python scripts/run_experiments.py plan --out /kaggle/working/exp        # all jobs, 28 queues
     CUDA_VISIBLE_DEVICES=0 python scripts/run_experiments.py worker --queue 2 --out ...
@@ -223,6 +225,72 @@ def step_sizes(model, v, ys, us, mcfg):
     return {"delta": np.stack(rec, 1), "transfer": np.asarray(v.transfer, np.float32)}
 
 
+# ------------------------------------------------------------------------------- robust extras
+def aux_outputs(model, v, ys, us, mcfg, L, chunk=128):
+    """Detachment logits (n, model horizons) and time-to-transfer forecast (n,) at every origin
+    t, window mode: the model sees frames t-L+1 .. t only (as forecast_origins)."""
+    import torch
+    from droplet.stage3.dataset import control_features
+    from droplet.stage3.features import options
+    dev = next(model.parameters()).device
+    xz = model_inputs(v, ys, options(mcfg))
+    x = torch.from_numpy(np.nan_to_num(xz).astype(np.float32)).to(dev)
+    xm = torch.from_numpy(np.isfinite(xz).astype(np.float32)).to(dev)
+    u = torch.from_numpy(control_features(v.u, us)).to(dev)
+    n = len(v.y)
+    det, ttt = None, np.full(n, np.nan, np.float32)
+    model.eval()
+    with torch.no_grad():
+        first = min(n, L)
+        o = model(x[None, :first], xm[None, :first], u[None, :first])
+        det = np.full((n, o["det"].shape[-1]), np.nan, np.float32)
+        det[:first], ttt[:first] = o["det"][0].cpu().numpy(), o["ttt"][0].cpu().numpy()
+        ends = np.arange(L, n)
+        for i in range(0, len(ends), chunk):
+            e = ends[i:i + chunk]
+            idx = torch.as_tensor(e[:, None] - L + 1 + np.arange(L)[None, :], device=dev)
+            o = model(x[idx], xm[idx], u[idx])
+            det[e], ttt[e] = o["det"][:, -1].cpu().numpy(), o["ttt"][:, -1].cpu().numpy()
+    return det, ttt
+
+
+def robust_extras(e, job, root, model, by, test, series, bank, ys, us, mcfg, H, Q, log):
+    """experiment key `robust: true`:
+    aux_<tag>.npz       per test cycle: det logits, ttt forecast (log1p frames), transfer flags
+    predictions_<tag>_<ssm|ridge|hold>_n<sigma>.npz   forecasts from inputs with Gaussian noise
+        of sigma x (training std) added to every descriptor of the test cycles (seed fixed per
+        draw); the scored targets stay clean."""
+    import dataclasses
+    from droplet.stage3.features import model_horizons
+    from droplet.stage3.train import forecast_origins
+    L = int(mcfg["history"])
+    try:
+        aux = {}
+        for s in test:
+            det, ttt = aux_outputs(model, by[s], ys, us, mcfg, L)
+            aux.update({f"{s}__det": det, f"{s}__ttt": ttt,
+                        f"{s}__transfer": np.asarray(by[s].transfer, np.float32),
+                        f"{s}__split": np.asarray(by[s].split)})
+        np.savez_compressed(Path(root) / f"aux_{tag(job)}.npz", horizons=np.asarray(model_horizons(mcfg)), **aux)
+    except Exception as err:
+        log(f"aux outputs not recorded: {err!r}")
+    for sig in e.get("noise_test", []):
+        rng = np.random.default_rng(1000 + int(job["r"]))
+        noisy = {}
+        for s in test:
+            v = by[s]
+            sd = np.asarray(ys.std, float)[:v.y.shape[1]]
+            noisy[s] = dataclasses.replace(v, y=v.y + float(sig) * sd * rng.standard_normal(v.y.shape))
+        preds = {"ssm": {s: forecast_origins(model, noisy[s], ys, us, mcfg, H, Q) for s in test},
+                 "ridge": {s: bank.predict(noisy[s], ys) for s in test},
+                 "hold": {s: hold_forecast(noisy[s], H, Q) for s in test}}
+        for m, p in preds.items():
+            a = LC.flatten(test, series, p, H, Q)
+            is_test = np.array([by[c].split[t] == LC.TEST for c, t in zip(a["cycle"], a["frame"])])
+            np.savez_compressed(Path(root) / f"predictions_{tag(job)}_{m}_n{sig}.npz", **a, is_test=is_test)
+        log(f"test-time noise sigma={sig}: done")
+
+
 # ------------------------------------------------------------------------------- one job
 def run_job(cfg, ex, lc, job, d, root, log, npz):
     import torch
@@ -269,6 +337,8 @@ def run_job(cfg, ex, lc, job, d, root, log, npz):
         except Exception as err:
             log(f"step sizes not recorded: {err!r}")
 
+    if e.get("robust") and mcfg.get("sequence_mode", "window") == "window" and e.get("mode") != "residual":
+        robust_extras(e, job, root, m, by, test, series, bank, ys, us, mcfg, H, Q, log)
     flat = {m: LC.flatten(test, series, p, H, Q) for m, p in preds.items()}
     assert LC.same_entries(flat["ssm"], flat["hold"]) and LC.same_entries(flat["ridge"], flat["hold"])
     split_of = {s: by[s].split for s in test}

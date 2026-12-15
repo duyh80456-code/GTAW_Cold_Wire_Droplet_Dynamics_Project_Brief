@@ -136,7 +136,8 @@ experiments:
   n_queues: 28
   # rough minutes per job on one T4 (only used to balance the queues)
   est_minutes: {default: 6, residual: 8, hist300: 10, hist600: 18, V2: 8, V3: 8, V4: 25, V5: 45,
-                random73: 7, loco_current: 6, cycle: 10}
+                random73: 7, loco_current: 6, cycle: 10,
+                linbranch_rob: 9, v0_rob: 9, noise_rob: 9, transformer_rob: 8}
   list:
     v0:           {}                                    # SSM V0 re-run in this pipeline (reference)
     residual:     {mode: residual}                      # B1: forecast = ridge + SSM(residual)
@@ -154,6 +155,11 @@ experiments:
     transformer_k3:  {kind: transformer, k: 3}
     transformer_k5:  {kind: transformer, k: 5}
     transformer_k7:  {kind: transformer, k: 7}
+    # re-runs with detachment / time-to-transfer outputs and test-time input noise (sigma x training std)
+    linbranch_rob:   {model: {linear_branch: 100}, robust: true, noise_test: [0.02, 0.05, 0.1, 0.2]}
+    v0_rob:          {robust: true, noise_test: [0.02, 0.05, 0.1, 0.2]}
+    noise_rob:       {model: {input_noise: 0.05}, robust: true, noise_test: [0.02, 0.05, 0.1, 0.2]}
+    transformer_rob: {kind: transformer, robust: true, noise_test: [0.02, 0.05, 0.1, 0.2]}
     hist300:      {model: {history: 300}, ridge_N: 300}
     hist600:      {model: {history: 600}, ridge_N: 600}
     V1:           {ablation_step: V1}                   # B7: ablation steps with the fixed rule
