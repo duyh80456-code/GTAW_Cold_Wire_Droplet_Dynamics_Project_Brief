@@ -18,6 +18,10 @@ Experiment keys (all optional):
                     ridge offset is OUT OF FOLD (ridge fitted on the other training cycles), on the
                     test cycles the ridge of all training cycles; where the ridge cannot forecast
                     (t < N - 1) the offset is the last value y(t).
+    probe: [...]    inference-only diagnostics of the trained model (run_probes):
+                    delta_channels  delta per layer x channel for every frame + A_log (probe_<tag>.npz)
+                    memory          input-gradient sensitivity S(k), k = 0..149, h = 20
+                    recurrent       recurrent step() forecasts (full history and reset at t-149)
     robust: true    also save detachment logits / time-to-transfer (aux_<tag>.npz) and, for every
                     sigma of `noise_test`, forecasts from noisy test inputs (*_n<sigma>.npz)
 
@@ -74,7 +78,20 @@ def folds_of(e, ex, lc, cond):
         return [f"{c:g}" for c in sorted({float(x) for x in cond["current_A"]})]
     if p == "random_blocks":
         return ["all"]
+    if p == "leave_one_cycle":                       # LOCO: 12 folds, fold = cycle name
+        return sorted(cond.index.str.replace("pk12_", "", regex=False))
+    if p == "leave_one_recording":                   # LORO: 4 folds, fold = recording 1..4
+        return sorted({str(recording_of(s)) for s in cond.index})
     raise SystemExit(f"unknown protocol {p!r}")
+
+
+RECORDINGS = {"A130": 1, "A180": 2, "H2": 3, "A230N": 4}
+
+
+def recording_of(stem):
+    """Recording of a cycle: 1 = A130_C0..C2, 2 = A180_C0..C3, 3 = H2_C1..C3 (second 180 A
+    recording), 4 = A230N_C1..C2."""
+    return RECORDINGS[str(stem).replace("pk12_", "").rsplit("_C", 1)[0]]
 
 
 def job_list(cfg, ex, lc, cond):
@@ -127,6 +144,10 @@ def build_run(cfg, ex, lc, e, job, cond, tables):
     p = e.get("protocol", "folds")
     if p == "folds":
         split = LC.run_split(lc["folds"], int(job["fold"]), job["r"], int(e.get("k", ex["k"])), False)
+    elif p == "leave_one_cycle":
+        split = {s: (LC.TEST if s == "pk12_" + str(job["fold"]) else LC.TRAIN) for s in tables}
+    elif p == "leave_one_recording":
+        split = {s: (LC.TEST if recording_of(s) == int(job["fold"]) else LC.TRAIN) for s in tables}
     elif p == "leave_one_current":
         c = float(job["fold"])
         split = {s: (LC.TEST if float(cond.loc[s, "current_A"]) == c else LC.TRAIN) for s in tables}
@@ -291,6 +312,113 @@ def robust_extras(e, job, root, model, by, test, series, bank, ys, us, mcfg, H, 
         log(f"test-time noise sigma={sig}: done")
 
 
+# ------------------------------------------------------------------------------- probes
+def run_probes(probes, job, root, model, by, test, ys, us, mcfg, H, Q, log):
+    """Inference-only diagnostics of a trained model (experiment key `probe`). Writes
+    probe_<tag>.npz / probe_<tag>.json; returns extra forecasts {name: {stem: array}}."""
+    import torch
+    from droplet.stage3.dataset import control_features
+    from droplet.stage3.features import model_horizons, options
+    from droplet.stage3.train import forecast_origins
+    dev = next(model.parameters()).device
+    mh, L = model_horizons(mcfg), int(mcfg["history"])
+    nq = len(mcfg["quantiles"])
+    is_ssm = hasattr(model, "blocks")
+    arrays, info, extra = {}, {"probes": list(probes)}, {}
+    model.eval()
+
+    def tensors(v):
+        xz = model_inputs(v, ys, options(mcfg))
+        return (torch.from_numpy(np.nan_to_num(xz).astype(np.float32)).to(dev),
+                torch.from_numpy(np.isfinite(xz).astype(np.float32)).to(dev),
+                torch.from_numpy(control_features(v.u, us)).to(dev))
+
+    if "delta_channels" in probes and is_ssm:
+        t0 = time.time()
+        for s in test:
+            x, xm, u = tensors(by[s])
+            rec, undo = [], []
+            for blk in model.blocks:
+                mx = blk.mixer
+                orig = mx._delta_BC
+
+                def hook(xx, u_dt, _o=orig):
+                    d, B, C = _o(xx, u_dt)
+                    rec.append(d[0].detach().float().cpu().numpy())
+                    return d, B, C
+                mx._delta_BC = hook
+                undo.append((mx, orig))
+            try:
+                with torch.no_grad():
+                    model(x[None], xm[None], u[None], return_states=True)
+            finally:
+                for mx, orig in undo:
+                    mx._delta_BC = orig
+            arrays[f"{s}__delta"] = np.stack(rec, 1).astype(np.float16)        # (n, layers, ED)
+            arrays[f"{s}__transfer"] = np.asarray(by[s].transfer, np.float32)
+        for i, blk in enumerate(model.blocks):
+            arrays[f"A_log_{i}"] = blk.mixer.A_log.detach().float().cpu().numpy()   # (ED, N)
+        info["delta_seconds"] = time.time() - t0
+
+    if "memory" in probes and 20 in mh:
+        t0 = time.time()
+        hi = mh.index(20)
+        tcols = [by[test[0]].cols.index(q) for q in Q]
+        comps = ["total"] + (["ssm"] if getattr(model, "lin", None) is not None else [])
+        sens = {c: [] for c in comps}
+        for s in test:
+            x, xm, u = tensors(by[s])
+            for t in range(L - 1, len(x), 5):
+                sl = slice(t - L + 1, t + 1)
+                for c in comps:
+                    lin = getattr(model, "lin", None)
+                    if c == "ssm":
+                        model.lin = None
+                    try:
+                        with torch.enable_grad():
+                            xw = x[sl][None].clone().requires_grad_(True)
+                            o = model(xw, xm[sl][None], u[sl][None])["q"][0, -1, hi][tcols, nq // 2]
+                            g2 = torch.zeros(L, device=dev)
+                            for j in range(len(tcols)):
+                                g, = torch.autograd.grad(o[j], xw, retain_graph=j < len(tcols) - 1)
+                                g2 += (g[0] ** 2).sum(-1)
+                    finally:
+                        if c == "ssm":
+                            model.lin = lin
+                    sens[c].append(torch.flip(g2.sqrt(), [0]).cpu().numpy())     # k = 0 is frame t
+        for c, v in sens.items():
+            arrays[f"memory_{c}"] = np.stack(v)                                 # (origins, L)
+        if getattr(model, "lin", None) is not None:
+            W = model.lin.W.detach().float().cpu().numpy()                      # (D, N, H)
+            arrays["memory_linear"] = np.sqrt((W[tcols, :, hi] ** 2).sum(0))   # (N,)
+        info["memory_seconds"] = time.time() - t0
+
+    if "recurrent" in probes and is_ssm:
+        t0 = time.time()
+        extra["ssmrec"] = {s: forecast_origins(model, by[s], ys, us, mcfg, H, Q, recurrent=True) for s in test}
+        info["recurrent_full_seconds"] = time.time() - t0
+        diffs, n_chk = [], 0
+        with torch.no_grad():
+            for s in test:
+                x, xm, u = tensors(by[s])
+                for t in range(L - 1, len(x), 25):
+                    c = model.init_cache(1, dev)
+                    for k in range(t - L + 1, t + 1):
+                        st, c = model.step(x[k][None], xm[k][None], u[k][None], c)
+                    qr = st["q"][0, 0]
+                    qw = model(x[None, t - L + 1:t + 1], xm[None, t - L + 1:t + 1], u[None, t - L + 1:t + 1])["q"][0, -1]
+                    diffs.append(float((qr - qw).abs().max()))
+                    n_chk += 1
+        info.update({"recurrent_reset_maxabs_z": max(diffs) if diffs else None,
+                     "recurrent_reset_meanabs_z": float(np.mean(diffs)) if diffs else None,
+                     "recurrent_reset_origins": n_chk})
+        log(f"recurrent (reset at t-{L - 1}) vs window: max |diff| {info['recurrent_reset_maxabs_z']} (z units)")
+    if arrays:
+        np.savez_compressed(Path(root) / f"probe_{tag(job)}.npz", **arrays)
+    json.dump(info, open(Path(root) / f"probe_{tag(job)}.json", "w"), indent=1, default=str)
+    return extra
+
+
 # ------------------------------------------------------------------------------- one job
 def run_job(cfg, ex, lc, job, d, root, log, npz):
     import torch
@@ -339,8 +467,14 @@ def run_job(cfg, ex, lc, job, d, root, log, npz):
 
     if e.get("robust") and mcfg.get("sequence_mode", "window") == "window" and e.get("mode") != "residual":
         robust_extras(e, job, root, m, by, test, series, bank, ys, us, mcfg, H, Q, log)
+    if e.get("probe"):
+        try:                                         # diagnostics only: never fail the job
+            extra = run_probes(e["probe"], job, root, m, by, test, ys, us, mcfg, H, Q, log)
+            preds.update(extra)
+        except Exception as err:
+            log(f"probes not recorded: {err!r}\n{traceback.format_exc()}")
     flat = {m: LC.flatten(test, series, p, H, Q) for m, p in preds.items()}
-    assert LC.same_entries(flat["ssm"], flat["hold"]) and LC.same_entries(flat["ridge"], flat["hold"])
+    assert all(LC.same_entries(a, flat["hold"]) for a in flat.values())
     split_of = {s: by[s].split for s in test}
     is_test = np.array([split_of[c][t] == LC.TEST for c, t in zip(flat["hold"]["cycle"], flat["hold"]["frame"])])
     for m, a in flat.items():

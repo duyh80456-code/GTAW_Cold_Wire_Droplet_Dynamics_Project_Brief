@@ -64,10 +64,24 @@ class ControlMambaBlock(MambaBlock):
     the complex numbers are carried as (real, imaginary) pairs."""
 
     def __init__(self, config: MambaConfig, d_u: int, osc: bool = False,
-                 periods=(20.0, 100.0)):
+                 periods=(20.0, 100.0), selective: str = "full", control_in_delta: bool = True):
         super().__init__(config)
         self.u_dt = nn.Linear(d_u, config.d_inner, bias=False)
         nn.init.zeros_(self.u_dt.weight)  # start from the unconditioned Mamba initialisation
+        # model.selective: "full" = Mamba (delta, B, C functions of the input);
+        # "fixdelta" = delta a learned constant per channel (B, C stay selective);
+        # "lti" = delta, B and C learned constants (S4D-like time-invariant SSM).
+        # The control term U c_t (model.control_in_delta) is added to delta in every variant.
+        self.selective = str(selective)
+        self.control_in_delta = bool(control_in_delta)
+        if self.selective not in ("full", "lti", "fixdelta"):
+            raise ValueError(f"selective = {selective!r}")
+        if self.selective != "full":
+            self.delta_c = nn.Parameter(self.dt_proj.bias.detach().clone())   # pre-softplus
+        if self.selective == "lti":
+            g = torch.Generator().manual_seed(0)
+            self.B_c = nn.Parameter(torch.randn(config.d_state, generator=g))
+            self.C_c = nn.Parameter(torch.randn(config.d_state, generator=g) / config.d_state ** 0.5)
         self.osc = bool(osc)
         if self.osc:
             with torch.no_grad():
@@ -77,6 +91,25 @@ class ControlMambaBlock(MambaBlock):
             self.omega_log = nn.Parameter(torch.log(omega))
             self.omega_log._no_weight_decay = True
 
+    def _udt(self, u):
+        return self.u_dt(u) if self.control_in_delta else None
+
+    def _sel(self, x, u_dt):
+        """delta (after softplus), B, C for x (..., ED) under model.selective."""
+        delta, B, C = torch.split(
+            self.x_proj(x), [self.config.dt_rank, self.config.d_state, self.config.d_state], dim=-1)
+        delta, B, C = self._apply_layernorms(delta, B, C)
+        if self.selective == "full":
+            delta = self.dt_proj(delta)
+        else:
+            delta = self.delta_c.expand(*x.shape[:-1], -1)
+        if self.selective == "lti":
+            B = self.B_c.expand(*x.shape[:-1], -1)
+            C = self.C_c.expand(*x.shape[:-1], -1)
+        if u_dt is not None:
+            delta = delta + u_dt
+        return F.softplus(delta), B, C
+
     def forward(self, x, u, return_states: bool = False):
         _, L, _ = x.shape
         xz = self.in_proj(x)
@@ -85,13 +118,15 @@ class ControlMambaBlock(MambaBlock):
         x = self.conv1d(x.transpose(1, 2))[:, :, :L].transpose(1, 2)
         x = F.silu(x)
         if return_states or self.osc:
-            y, hs = self.ssm_states(x, self.u_dt(u))
+            y, hs = self.ssm_states(x, self._udt(u))
             out = self.out_proj(y * F.silu(z))
             return (out, (hs, x_pre)) if return_states else out
-        y = self.ssm(x, z, self.u_dt(u))
+        y = self.ssm(x, z, self._udt(u))
         return self.out_proj(y * F.silu(z))
 
     def _delta_BC(self, x, u_dt):
+        if self.selective != "full":
+            return self._sel(x, u_dt)
         deltaBC = self.x_proj(x)
         delta, B, C = torch.split(
             deltaBC, [self.config.dt_rank, self.config.d_state, self.config.d_state], dim=-1)
@@ -104,6 +139,11 @@ class ControlMambaBlock(MambaBlock):
     def ssm(self, x, z, u_dt=None):
         A = -torch.exp(self.A_log.float())
         D = self.D.float()
+        if self.selective != "full":
+            delta, B, C = self._sel(x, u_dt)
+            if self.config.pscan:
+                return self.selective_scan(x, delta, A, B, C, D)
+            return self.selective_scan_seq(x, delta, A, B, C, D)
         deltaBC = self.x_proj(x)
         delta, B, C = torch.split(
             deltaBC, [self.config.dt_rank, self.config.d_state, self.config.d_state], dim=-1)
@@ -157,20 +197,14 @@ class ControlMambaBlock(MambaBlock):
         x_cache = x.unsqueeze(2)
         x = self.conv1d(torch.cat([inputs, x_cache], dim=2))[:, :, self.config.d_conv - 1]
         x = F.silu(x)
-        y, h = self.ssm_step(x, h, self.u_dt(u))
+        y, h = self.ssm_step(x, h, self._udt(u))
         out = self.out_proj(y * F.silu(z))
         return out, (h, torch.cat([inputs[:, :, 1:], x_cache], dim=2))
 
     def ssm_step(self, x, h, u_dt=None):
         A = -torch.exp(self.A_log.float())
         D = self.D.float()
-        delta, B, C = torch.split(
-            self.x_proj(x), [self.config.dt_rank, self.config.d_state, self.config.d_state], dim=-1)
-        delta, B, C = self._apply_layernorms(delta, B, C)
-        delta = self.dt_proj(delta)
-        if u_dt is not None:
-            delta = delta + u_dt
-        delta = F.softplus(delta)
+        delta, B, C = self._sel(x, u_dt)
         BX = delta.unsqueeze(-1) * B.unsqueeze(1) * x.unsqueeze(-1)
         if self.osc:
             if h is None:
@@ -191,9 +225,10 @@ class ControlMambaBlock(MambaBlock):
 
 
 class ControlResidualBlock(nn.Module):
-    def __init__(self, config: MambaConfig, d_u: int, osc: bool = False, periods=(20.0, 100.0)):
+    def __init__(self, config: MambaConfig, d_u: int, osc: bool = False, periods=(20.0, 100.0),
+                 selective: str = "full", control_in_delta: bool = True):
         super().__init__()
-        self.mixer = ControlMambaBlock(config, d_u, osc, periods)
+        self.mixer = ControlMambaBlock(config, d_u, osc, periods, selective, control_in_delta)
         self.norm = RMSNorm(config.d_model, config.rms_norm_eps, config.mup)
 
     def forward(self, x, u, return_states: bool = False):
@@ -230,11 +265,12 @@ class PhysicsSSM(nn.Module):
     def __init__(self, n_desc: int, n_ctrl: int, horizons, quantiles, d_model: int = 128,
                  n_layers: int = 4, d_state: int = 16, use_cuda: bool = False,
                  dropout: float = 0.0, osc: bool = False, osc_periods=(20.0, 100.0),
-                 linear_branch: int = 0):
+                 linear_branch: int = 0, selective: str = "full", control_in_delta: bool = True):
         super().__init__()
         cfg = MambaConfig(d_model=d_model, n_layers=n_layers, d_state=d_state, use_cuda=False)
         self.inp = nn.Linear(2 * n_desc + n_ctrl, d_model)
-        self.blocks = nn.ModuleList([ControlResidualBlock(cfg, n_ctrl, osc, osc_periods)
+        self.blocks = nn.ModuleList([ControlResidualBlock(cfg, n_ctrl, osc, osc_periods,
+                                                          selective, control_in_delta)
                                      for _ in range(n_layers)])
         self.norm = RMSNorm(d_model)
         self.heads = Heads(d_model, n_desc, horizons, quantiles)
@@ -264,9 +300,14 @@ class PhysicsSSM(nn.Module):
         return out
 
     def init_cache(self, batch: int, device=None):
+        """One (state, conv inputs) pair per block; with the linear branch one more entry:
+        the ring buffer of the last N masked standardised inputs (B, N, D), oldest first."""
         cfg = self.blocks[0].mixer.config
-        return [(None, torch.zeros(batch, cfg.d_inner, cfg.d_conv - 1, device=device))
-                for _ in self.blocks]
+        c = [(None, torch.zeros(batch, cfg.d_inner, cfg.d_conv - 1, device=device))
+             for _ in self.blocks]
+        if self.lin is not None:
+            c.append(torch.zeros(batch, self.lin.N, self.lin.W.shape[0], device=device))
+        return c
 
     def caches_at(self, states, b_idx, t_idx):
         """Recurrent caches after frame t_idx[i] of sequence b_idx[i], from the states of a
@@ -285,15 +326,22 @@ class PhysicsSSM(nn.Module):
     def step(self, x_t, xmask_t, u_t, caches):
         """One frame: x_t, xmask_t (B, D), u_t (B, U) -> outputs with L = 1, new caches.
         Constant cost per frame (the deployment mode)."""
-        if self.lin is not None:
-            raise NotImplementedError("linear_branch needs the window forward(), not step()")
         h = self.inp(torch.cat([x_t, xmask_t, u_t], -1))
         new = []
-        for blk, c in zip(self.blocks, caches):
+        for blk, c in zip(self.blocks, caches[:len(self.blocks)]):
             h, c = blk.step(h, u_t, c)
             h = self._after_block(h)
             new.append(c)
-        return self.heads(self.norm(h)[:, None]), new
+        out = self.heads(self.norm(h)[:, None])
+        if self.lin is not None:
+            if len(caches) <= len(self.blocks):
+                raise ValueError("linear_branch: build the caches with init_cache()")
+            buf = torch.cat([caches[-1][:, 1:], (x_t * xmask_t)[:, None]], 1)   # ring buffer
+            win = torch.flip(buf, [1])                                         # k = 0 is frame t
+            off = torch.einsum("bkd,dkh->bhd", win, self.lin.W) + self.lin.c   # (B, H, D)
+            out["q"] = out["q"] + off[:, None, :, :, None]
+            new.append(buf)
+        return out, new
 
 
 # -------------------------------------------------------------------------- reference models
@@ -379,11 +427,14 @@ def build_model(kind: str, n_desc: int, n_ctrl: int, mcfg: Dict) -> nn.Module:
                           mcfg.get("n_layers", 4), mcfg.get("d_state", 16),
                           dropout=float(o["dropout"]), osc=o["osc_states"],
                           osc_periods=tuple(o["osc_period_frames"]),
-                          linear_branch=o["linear_branch"])
+                          linear_branch=o["linear_branch"], selective=o["selective"],
+                          control_in_delta=o["control_in_delta"])
     if o["linear_branch"]:
         raise ValueError("model.linear_branch is an option of the SSM (kind 'ssm') only")
     if o["osc_states"]:
         raise ValueError("model.osc_states is an option of the SSM blocks (kind 'ssm') only")
+    if o["selective"] != "full" or not o["control_in_delta"]:
+        raise ValueError("model.selective / control_in_delta are options of the SSM (kind 'ssm') only")
     if kind == "lstm":
         return LSTMModel(n_desc, n_ctrl, hz, qs, mcfg.get("d_model", 128), dropout=float(o["dropout"]))
     if kind == "pinn":

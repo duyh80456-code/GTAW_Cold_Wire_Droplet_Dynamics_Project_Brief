@@ -138,7 +138,8 @@ experiments:
   est_minutes: {default: 6, residual: 8, hist300: 10, hist600: 18, V2: 8, V3: 8, V4: 25, V5: 45,
                 random73: 7, loco_current: 6, cycle: 10,
                 linbranch_rob: 9, v0_rob: 9, noise_rob: 9, transformer_rob: 8,
-                linbranch_rob2: 8, v0_rob2: 8, noise_rob2: 8, transformer_rob2: 7}
+                linbranch_rob2: 8, v0_rob2: 8, noise_rob2: 8, transformer_rob2: 7,
+                v0_probe: 10, linbranch_probe: 10, transformer_probe: 8, lin_small: 4}
   list:
     v0:           {}                                    # SSM V0 re-run in this pipeline (reference)
     residual:     {mode: residual}                      # B1: forecast = ridge + SSM(residual)
@@ -166,6 +167,29 @@ experiments:
     v0_rob2:          {robust: true, noise_test: [0.25, 0.3, 0.5]}
     noise_rob2:       {model: {input_noise: 0.05}, robust: true, noise_test: [0.25, 0.3, 0.5]}
     transformer_rob2: {kind: transformer, robust: true, noise_test: [0.25, 0.3, 0.5]}
+    # ---- paper wave: selectivity ablation (B1), probes (B2, B3, C1), small model (C4a)
+    v0_lti:          {model: {selective: lti}}                       # delta, B, C constant (S4D-like LTI)
+    v0_fixdelta:     {model: {selective: fixdelta}}                  # delta constant, B, C selective
+    v0_nocontrol:    {model: {control_in_delta: false}}              # no U c_t inside delta
+    lin_lti:         {model: {linear_branch: 100, selective: lti}}
+    lin_fixdelta:    {model: {linear_branch: 100, selective: fixdelta}}
+    lin_nocontrol:   {model: {linear_branch: 100, control_in_delta: false}}
+    v0_probe:        {probe: [delta_channels, memory, recurrent]}    # = v0 + inference diagnostics
+    linbranch_probe: {model: {linear_branch: 100}, probe: [delta_channels, memory, recurrent]}
+    transformer_probe: {kind: transformer, probe: [memory]}
+    lin_small:       {model: {linear_branch: 100, d_model: 64, n_layers: 2}}
+    # ---- leave-one-cycle-out (A1, B1) and leave-one-recording-out (A3)
+    loco_linbranch:  {protocol: leave_one_cycle, model: {linear_branch: 100}}
+    loco_v0:         {protocol: leave_one_cycle}
+    loco_transformer: {protocol: leave_one_cycle, kind: transformer}
+    loco_v0_lti:     {protocol: leave_one_cycle, model: {selective: lti}}
+    loco_v0_fixdelta: {protocol: leave_one_cycle, model: {selective: fixdelta}}
+    loco_v0_nocontrol: {protocol: leave_one_cycle, model: {control_in_delta: false}}
+    loco_lin_lti:    {protocol: leave_one_cycle, model: {linear_branch: 100, selective: lti}}
+    loco_lin_fixdelta: {protocol: leave_one_cycle, model: {linear_branch: 100, selective: fixdelta}}
+    loco_lin_nocontrol: {protocol: leave_one_cycle, model: {linear_branch: 100, control_in_delta: false}}
+    loro_linbranch:  {protocol: leave_one_recording, model: {linear_branch: 100}}
+    loro_v0:         {protocol: leave_one_recording}
     hist300:      {model: {history: 300}, ridge_N: 300}
     hist600:      {model: {history: 600}, ridge_N: 600}
     V1:           {ablation_step: V1}                   # B7: ablation steps with the fixed rule

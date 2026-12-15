@@ -512,13 +512,14 @@ def _inverse_cols(ys: Scaler, z: np.ndarray, cols_idx) -> np.ndarray:
 @torch.no_grad()
 def forecast_origins(model, v: VideoSeries, ys: Scaler, us: Scaler, mcfg: Dict,
                      horizons: Sequence[int], cols: Sequence[str], history: Optional[int] = None,
-                     chunk: int = 128) -> np.ndarray:
+                     chunk: int = 128, recurrent: bool = False) -> np.ndarray:
     """Forecast made at EVERY frame t of one series with the frames 0 .. t only.
 
     Returns (n, len(horizons), len(cols), Q) in physical units: the quantiles of y(t + h) for
     the columns `cols`; NaN where t + h is past the end or the forecast cannot be made.
       sequence_mode window: the model sees the last `history` frames (fewer at the start)
       sequence_mode cycle, direct: step() from frame 0 (recurrent, every frame once)
+      recurrent = True (window-trained SSM): step() from frame 0, i.e. the full history
       forecast_mode rollout: step() from frame 0; from every t the model runs on its own median
         (no quantiles: Q entries 0 and -1 are NaN). With causal k-frame inputs the fed-back value
         x_hat(t + h + s), s = (k - 1) // 2, is the forecast of y(t + h) (a causal k-mean at
@@ -552,7 +553,7 @@ def forecast_origins(model, v: VideoSeries, ys: Scaler, us: Scaler, mcfg: Dict,
             out[ok, j, :, Q // 2] = _inverse_cols(ys, z[ok], ci)
         return out
 
-    if o["sequence_mode"] == "cycle":
+    if o["sequence_mode"] == "cycle" or recurrent:
         caches = model.init_cache(1, dev)
         qs = []
         for t in range(n):

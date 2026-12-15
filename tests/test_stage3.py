@@ -1049,3 +1049,68 @@ def test_transformer_is_causal():
     x2 = x.clone(); x2[:, 12:] += 5.0                                   # change the future only
     b = m(x2, torch.ones_like(x2), u)["q"]
     assert torch.allclose(a[:, :12], b[:, :12], atol=1e-5) and not torch.allclose(a[:, 12:], b[:, 12:])
+
+
+_SSM_CFG = {"quantiles": [0.1, 0.5, 0.9], "horizons_frames": [1, 5], "d_model": 16, "n_layers": 2,
+            "d_state": 4}
+
+
+@pytest.mark.parametrize("extra", [{}, {"selective": "lti"}, {"selective": "fixdelta"},
+                                   {"control_in_delta": False}, {"linear_branch": 6}])
+def test_ssm_is_causal(extra):
+    torch.manual_seed(0)
+    m = build_model("ssm", 3, 2, {**_SSM_CFG, **extra}).eval()
+    x, u = torch.randn(1, 20, 3), torch.randn(1, 20, 2)
+    a = m(x, torch.ones_like(x), u)["q"]
+    x2, u2 = x.clone(), u.clone()
+    x2[:, 12:] += 5.0                                                   # change the future only
+    u2[:, 12:] -= 3.0
+    b = m(x2, torch.ones_like(x2), u2)["q"]
+    assert torch.allclose(a[:, :12], b[:, :12], atol=1e-5) and not torch.allclose(a[:, 12:], b[:, 12:])
+
+
+@pytest.mark.parametrize("extra", [{}, {"selective": "lti"}, {"selective": "fixdelta"},
+                                   {"control_in_delta": False}, {"linear_branch": 6}])
+def test_ssm_recurrent_equals_window(extra):
+    """step() frame by frame from an empty state == forward() on the same frames."""
+    torch.manual_seed(1)
+    m = build_model("ssm", 3, 2, {**_SSM_CFG, **extra}).eval()
+    for blk in m.blocks:                                                # non-trivial control path
+        torch.nn.init.normal_(blk.mixer.u_dt.weight, std=0.3)
+    if m.lin is not None:
+        torch.nn.init.normal_(m.lin.W, std=0.3)
+    x, u = torch.randn(1, 15, 3), torch.randn(1, 15, 2)
+    xm = (torch.rand(1, 15, 3) > 0.2).float()
+    with torch.no_grad():
+        w = m(x, xm, u)["q"][0]                                         # (L, H, D, Q)
+        c = m.init_cache(1)
+        rec = []
+        for t in range(15):
+            st, c = m.step(x[:, t], xm[:, t], u[:, t], c)
+            rec.append(st["q"][0, 0])
+    assert torch.allclose(torch.stack(rec), w, atol=1e-4)
+
+
+def test_linbranch_recurrent_equals_window():
+    torch.manual_seed(2)
+    m = build_model("ssm", 3, 2, {**_SSM_CFG, "linear_branch": 6}).eval()
+    torch.nn.init.normal_(m.lin.W, std=0.5)
+    torch.nn.init.normal_(m.lin.c, std=0.5)
+    x, u = torch.randn(1, 12, 3), torch.randn(1, 12, 2)
+    xm = torch.ones_like(x)
+    with torch.no_grad():
+        w = m(x, xm, u)["q"][0, -1]
+        c = m.init_cache(1)
+        for t in range(12):
+            st, c = m.step(x[:, t], xm[:, t], u[:, t], c)
+    assert torch.allclose(st["q"][0, 0], w, atol=1e-4)
+
+
+def test_selective_variants_differ_in_parameters():
+    base = build_model("ssm", 3, 2, _SSM_CFG)
+    lti = build_model("ssm", 3, 2, {**_SSM_CFG, "selective": "lti"})
+    fix = build_model("ssm", 3, 2, {**_SSM_CFG, "selective": "fixdelta"})
+    assert hasattr(lti.blocks[0].mixer, "B_c") and hasattr(fix.blocks[0].mixer, "delta_c")
+    assert not hasattr(base.blocks[0].mixer, "delta_c")
+    with pytest.raises(ValueError):
+        build_model("transformer", 3, 2, {**_SSM_CFG, "selective": "lti"})

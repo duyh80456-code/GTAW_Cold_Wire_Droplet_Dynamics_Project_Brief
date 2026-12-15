@@ -39,9 +39,11 @@ OPTION_DEFAULTS = dict(
     osc_period_frames=(20.0, 100.0),
     input_noise=0.0,
     linear_branch=0,
+    selective="full",       # full | lti (constant delta, B, C) | fixdelta (constant delta)
+    control_in_delta=True,   # the control term U c_t inside delta
 )
 CHOICES = dict(target_mode=("absolute", "delta"), sequence_mode=("window", "cycle"),
-               forecast_mode=("direct", "rollout"))
+               forecast_mode=("direct", "rollout"), selective=("full", "lti", "fixdelta"))
 
 
 def options(mcfg: Dict) -> Dict:
@@ -55,6 +57,9 @@ def options(mcfg: Dict) -> Dict:
     o["osc_states"] = bool(o["osc_states"])
     o["input_noise"] = float(o["input_noise"] or 0.0)
     o["linear_branch"] = int(o["linear_branch"] or 0)
+    o["control_in_delta"] = bool(o["control_in_delta"])
+    if o["selective"] != "full" and o["osc_states"]:
+        raise ValueError("model.selective lti / fixdelta is implemented for real states only")
     if o["linear_branch"] and o["sequence_mode"] != "window":
         raise ValueError("linear_branch is implemented for sequence_mode window only")
     if o["forecast_mode"] == "rollout" and o["sequence_mode"] != "cycle":
