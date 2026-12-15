@@ -124,7 +124,7 @@ def build_run(cfg, ex, lc, e, job, cond, tables):
     """(videos, train stems, test stems) of one job."""
     p = e.get("protocol", "folds")
     if p == "folds":
-        split = LC.run_split(lc["folds"], int(job["fold"]), job["r"], int(ex["k"]), False)
+        split = LC.run_split(lc["folds"], int(job["fold"]), job["r"], int(e.get("k", ex["k"])), False)
     elif p == "leave_one_current":
         c = float(job["fold"])
         split = {s: (LC.TEST if float(cond.loc[s, "current_A"]) == c else LC.TRAIN) for s in tables}
@@ -191,6 +191,38 @@ def ridge_base(vids, ys, bank_args, fit_full, mh):
     return out
 
 
+# ------------------------------------------------------------------------------- step sizes
+def step_sizes(model, v, ys, us, mcfg):
+    """Selective step size delta of every SSM layer on one whole cycle: the mean over channels
+    per frame (n, n_layers), with the transfer flags. delta depends on the frame and the short
+    causal convolution only, not on the state, so one pass over the cycle gives the delta of
+    every forecast window. Large delta = the state forgets its past faster."""
+    import torch
+    from droplet.stage3.dataset import control_features
+    from droplet.stage3.features import options
+    dev = next(model.parameters()).device
+    xz = model_inputs(v, ys, options(mcfg))
+    x = torch.from_numpy(np.nan_to_num(xz).astype(np.float32))[None].to(dev)
+    xm = torch.from_numpy(np.isfinite(xz).astype(np.float32))[None].to(dev)
+    u = torch.from_numpy(control_features(v.u, us))[None].to(dev)
+    rec, undo = [], []
+    for blk in model.blocks:
+        mx = blk.mixer
+        orig = mx._delta_BC
+        def hook(xx, u_dt, _o=orig):
+            d, B, C = _o(xx, u_dt)
+            rec.append(d.mean(-1)[0].detach().float().cpu().numpy())
+            return d, B, C
+        mx._delta_BC = hook
+        undo.append((mx, orig))
+    model.eval()
+    with torch.no_grad():
+        model(x, xm, u, return_states=True)
+    for mx, orig in undo:
+        mx._delta_BC = orig
+    return {"delta": np.stack(rec, 1), "transfer": np.asarray(v.transfer, np.float32)}
+
+
 # ------------------------------------------------------------------------------- one job
 def run_job(cfg, ex, lc, job, d, root, log, npz):
     import torch
@@ -228,6 +260,14 @@ def run_job(cfg, ex, lc, job, d, root, log, npz):
                     device=dev, scalers=(ys, us))
     preds["ssm"] = {s: forecast_origins(r["model"], by[s], ys, us, mcfg, H, Q) for s in test}
     ssm_sec = time.time() - t1
+    m = r["model"]
+    if hasattr(m, "blocks") and getattr(m, "lin", None) is None and not mcfg.get("shape_latent"):
+        try:                                         # diagnostics only: never fail the job
+            np.savez_compressed(Path(root) / f"delta_{tag(job)}.npz",
+                                **{f"{s}__{k}": a for s in test
+                                   for k, a in step_sizes(m, by[s], ys, us, mcfg).items()})
+        except Exception as err:
+            log(f"step sizes not recorded: {err!r}")
 
     flat = {m: LC.flatten(test, series, p, H, Q) for m, p in preds.items()}
     assert LC.same_entries(flat["ssm"], flat["hold"]) and LC.same_entries(flat["ridge"], flat["hold"])

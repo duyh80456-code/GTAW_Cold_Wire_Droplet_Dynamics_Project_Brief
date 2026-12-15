@@ -136,7 +136,7 @@ experiments:
   n_queues: 28
   # rough minutes per job on one T4 (only used to balance the queues)
   est_minutes: {default: 6, residual: 8, hist300: 10, hist600: 18, V2: 8, V3: 8, V4: 25, V5: 45,
-                random73: 7, loco_current: 6}
+                random73: 7, loco_current: 6, cycle: 10}
   list:
     v0:           {}                                    # SSM V0 re-run in this pipeline (reference)
     residual:     {mode: residual}                      # B1: forecast = ridge + SSM(residual)
@@ -146,6 +146,14 @@ experiments:
     lin_hist50:   {model: {history: 50, linear_branch: 50}, ridge_N: 50}   # B2 + B3 together
     transformer:     {kind: transformer}                               # causal transformer reference, 2 layers
     transformer_h50: {kind: transformer, model: {history: 50}, ridge_N: 50}
+    cycle:           {model: {sequence_mode: cycle}}   # no window: recurrent over the whole cycle (does the SSM forget by itself?)
+    v0_delta:        {}                                # = v0, re-run to record the step sizes delta
+    v0_k3:           {k: 3}                            # learning curve, same splits as learning_curve
+    v0_k5:           {k: 5}
+    v0_k7:           {k: 7}
+    transformer_k3:  {kind: transformer, k: 3}
+    transformer_k5:  {kind: transformer, k: 5}
+    transformer_k7:  {kind: transformer, k: 7}
     hist300:      {model: {history: 300}, ridge_N: 300}
     hist600:      {model: {history: 600}, ridge_N: 600}
     V1:           {ablation_step: V1}                   # B7: ablation steps with the fixed rule
