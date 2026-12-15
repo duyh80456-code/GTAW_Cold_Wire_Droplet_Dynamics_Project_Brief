@@ -210,7 +210,7 @@ def test_mass_loss_is_near_zero_on_ground_truth(synthetic_videos):
     assert truth < 0.05 and noisy > 5 * truth
 
 
-@pytest.mark.parametrize("kind", ["ssm", "lstm", "pinn"])
+@pytest.mark.parametrize("kind", ["ssm", "lstm", "pinn", "transformer"])
 def test_training_runs_and_scores(synthetic_videos, tmp_path, kind):
     _, vids = synthetic_videos
     r = train_model(kind, vids, MCFG, seed=0, out_dir=tmp_path, log=lambda *a: None)
@@ -1038,3 +1038,14 @@ def test_residual_base_shifts_targets_and_forecast(synthetic_videos):
     c = v.cols.index("area_mm2")
     d = (f1 - f0)[np.isfinite(f0)]
     assert np.allclose(d, 0.25 * ys.std[c], rtol=1e-4)
+
+
+def test_transformer_is_causal():
+    from droplet.stage3.model import build_model
+    torch.manual_seed(0)
+    m = build_model("transformer", 3, 2, {"quantiles": [0.1, 0.5, 0.9], "horizons_frames": [1, 5]}).eval()
+    x, u = torch.randn(1, 20, 3), torch.randn(1, 20, 2)
+    a = m(x, torch.ones_like(x), u)["q"]
+    x2 = x.clone(); x2[:, 12:] += 5.0                                   # change the future only
+    b = m(x2, torch.ones_like(x2), u)["q"]
+    assert torch.allclose(a[:, :12], b[:, :12], atol=1e-5) and not torch.allclose(a[:, 12:], b[:, 12:])

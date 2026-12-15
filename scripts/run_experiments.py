@@ -224,7 +224,7 @@ def run_job(cfg, ex, lc, job, d, root, log, npz):
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     t1 = time.time()
-    r = train_model("ssm", vids, mcfg, job["r"], d, use_physics=False, log=log,
+    r = train_model(e.get("kind", "ssm"), vids, mcfg, job["r"], d, use_physics=False, log=log,
                     device=dev, scalers=(ys, us))
     preds["ssm"] = {s: forecast_origins(r["model"], by[s], ys, us, mcfg, H, Q) for s in test}
     ssm_sec = time.time() - t1

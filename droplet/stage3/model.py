@@ -315,6 +315,36 @@ class LSTMModel(nn.Module):
         return self.heads(self.drop(h) if self.drop is not None else h)
 
 
+class TransformerModel(nn.Module):
+    """Small causal transformer reference: per-frame tokens, sinusoidal positions, causal mask,
+    pre-norm encoder layers, the same inputs, heads and losses as the SSM."""
+
+    def __init__(self, n_desc, n_ctrl, horizons, quantiles, d_model: int = 128, n_layers: int = 2,
+                 n_heads: int = 4, dropout: float = 0.0):
+        super().__init__()
+        self.d = d_model
+        self.inp = nn.Linear(2 * n_desc + n_ctrl, d_model)
+        layer = nn.TransformerEncoderLayer(d_model, n_heads, 2 * d_model, dropout,
+                                           batch_first=True, norm_first=True)
+        self.enc = nn.TransformerEncoder(layer, n_layers, enable_nested_tensor=False)
+        self.norm = nn.LayerNorm(d_model)
+        self.heads = Heads(d_model, n_desc, horizons, quantiles)
+
+    def _pos(self, L, device):
+        pos = torch.arange(L, device=device, dtype=torch.float32)[:, None]
+        div = torch.exp(torch.arange(0, self.d, 2, device=device, dtype=torch.float32)
+                        * (-math.log(10000.0) / self.d))
+        pe = torch.zeros(L, self.d, device=device)
+        pe[:, 0::2], pe[:, 1::2] = torch.sin(pos * div), torch.cos(pos * div)
+        return pe
+
+    def forward(self, x, xmask, u):
+        L = x.shape[1]
+        h = self.inp(torch.cat([x, xmask, u], -1)) + self._pos(L, x.device)
+        causal = torch.triu(torch.full((L, L), float("-inf"), device=x.device), 1)
+        return self.heads(self.norm(self.enc(h, mask=causal)))
+
+
 class PINNMLP(nn.Module):
     """PINN reference in the spirit of Liang et al. [2]: a plain tanh MLP trained with the same
     data + physics loss. Applied causally at every step to the last `context` frames + u."""
@@ -358,6 +388,10 @@ def build_model(kind: str, n_desc: int, n_ctrl: int, mcfg: Dict) -> nn.Module:
         return LSTMModel(n_desc, n_ctrl, hz, qs, mcfg.get("d_model", 128), dropout=float(o["dropout"]))
     if kind == "pinn":
         return PINNMLP(n_desc, n_ctrl, hz, qs)
+    if kind == "transformer":
+        return TransformerModel(n_desc, n_ctrl, hz, qs, mcfg.get("d_model", 128),
+                                int(mcfg.get("tf_layers", 2)), int(mcfg.get("tf_heads", 4)),
+                                dropout=float(o["dropout"]))
     raise ValueError(kind)
 
 
