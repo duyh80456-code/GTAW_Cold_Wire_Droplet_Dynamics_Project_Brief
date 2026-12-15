@@ -104,7 +104,11 @@ def plan(cfg, args):
     ex, lc = exp_cfg(cfg)
     cond, _ = T3.load_real(cfg)
     jobs = job_list(cfg, ex, lc, cond)
-    queues, load = plan_queues(jobs, int(ex["n_queues"]))
+    if args.only:                                    # a follow-up wave: only these experiments
+        keep = set(args.only.split(","))
+        assert keep <= set(ex["list"]), f"unknown experiments {keep - set(ex['list'])}"
+        jobs = [j for j in jobs if j["exp"] in keep]
+    queues, load = plan_queues(jobs, args.n_queues or int(ex["n_queues"]))
     root = Path(args.out)
     root.mkdir(parents=True, exist_ok=True)
     json.dump({"queues": queues, "est_minutes": load, "n_jobs": len(jobs)},
@@ -282,6 +286,8 @@ def main():
     ap.add_argument("--config", default="configs/package12.yaml")
     ap.add_argument("--out", required=True)
     ap.add_argument("--queue", type=int, default=0)
+    ap.add_argument("--only", default="", help="plan: comma-separated experiment names (default all)")
+    ap.add_argument("--n-queues", type=int, default=0, help="plan: number of queues (default from the config)")
     ap.add_argument("--npz", default=os.environ.get("ALIGNED_NPZ"),
                     help="aligned.npz (shape PCA of the ablation steps V3 .. V5)")
     args = ap.parse_args()

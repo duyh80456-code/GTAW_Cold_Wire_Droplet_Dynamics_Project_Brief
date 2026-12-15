@@ -143,6 +143,7 @@ experiments:
     linbranch:    {model: {linear_branch: 100}}         # B2: DLinear-style skip path in the SSM
     noise:        {model: {input_noise: 0.05}}          # B6: input noise during training
     hist50:       {model: {history: 50}, ridge_N: 50}   # B3: history length (SSM window, ridge lags)
+    lin_hist50:   {model: {history: 50, linear_branch: 50}, ridge_N: 50}   # B2 + B3 together
     hist300:      {model: {history: 300}, ridge_N: 300}
     hist600:      {model: {history: 600}, ridge_N: 600}
     V1:           {ablation_step: V1}                   # B7: ablation steps with the fixed rule
