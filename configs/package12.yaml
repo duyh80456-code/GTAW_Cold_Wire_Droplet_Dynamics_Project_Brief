@@ -152,7 +152,8 @@ experiments:
                 g_transformer_1e3_s800: 4, g_transformer_1e3_s3000: 14, g_transformer_3e3_s800: 4, g_transformer_3e3_s3000: 14,
                 g_lstm_3e4_s800: 3, g_lstm_3e4_s3000: 10, g_lstm_1e3_s800: 3, g_lstm_1e3_s3000: 10,
                 g_lstm_3e3_s800: 3, g_lstm_3e3_s3000: 10, g_gru_3e4_s800: 3, g_gru_3e4_s3000: 10,
-                g_gru_1e3_s800: 3, g_gru_1e3_s3000: 10, g_gru_3e3_s800: 3, g_gru_3e3_s3000: 10}
+                g_gru_1e3_s800: 3, g_gru_1e3_s3000: 10, g_gru_3e3_s800: 3, g_gru_3e3_s3000: 10,
+                loro_lin_lti: 7, loro_v0_lti: 7, loro_lstm_t: 10, loro_gru_t: 10, loro_transformer: 4}
   list:
     v0:           {}                                    # SSM V0 re-run in this pipeline (reference)
     residual:     {mode: residual}                      # B1: forecast = ridge + SSM(residual)
@@ -265,6 +266,12 @@ experiments:
     loco_lin_nocontrol: {protocol: leave_one_cycle, model: {linear_branch: 100, control_in_delta: false}}
     loro_linbranch:  {protocol: leave_one_recording, model: {linear_branch: 100}}
     loro_v0:         {protocol: leave_one_recording}
+    # T37 leave-one-recording-out for the SSM variants vs the tuned RNNs (loro_linbranch / loro_v0 above)
+    loro_lin_lti:    {protocol: leave_one_recording, model: {linear_branch: 100, selective: lti}}
+    loro_v0_lti:     {protocol: leave_one_recording, model: {selective: lti}}
+    loro_lstm_t:     {protocol: leave_one_recording, kind: lstm, model: {lr: 3.0e-3, fixed_steps: 3000}}
+    loro_gru_t:      {protocol: leave_one_recording, kind: gru, model: {lr: 3.0e-3, fixed_steps: 3000}}
+    loro_transformer: {protocol: leave_one_recording, kind: transformer}
     hist300:      {model: {history: 300}, ridge_N: 300}
     hist600:      {model: {history: 600}, ridge_N: 600}
     V1:           {ablation_step: V1}                   # B7: ablation steps with the fixed rule
