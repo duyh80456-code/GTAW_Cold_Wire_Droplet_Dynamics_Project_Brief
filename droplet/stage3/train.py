@@ -187,9 +187,17 @@ def _train_fixed_steps(kind, model, dl, opt, steps, mcfg, phys, use_physics, wts
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: 0.5 * (1.0 + math.cos(math.pi * min(s, steps) / steps)))
     history, agg, n_agg, step, t0 = [], {}, 0, 0, time.time()
+    cuda = next(model.parameters()).is_cuda
+    if cuda:
+        torch.cuda.reset_peak_memory_stats()
+    sync = (lambda: torch.cuda.synchronize()) if cuda else (lambda: None)
+    step_times, t_first, t_prev = [], None, None
     model.train()
     while step < steps:
         for b in dl:                                    # a new shuffle every pass
+            if t_first is None:
+                sync()
+                t_first = t_prev = time.perf_counter()
             _, L = _step_losses(model, b, mcfg, phys, use_physics, wts_t)
             opt.zero_grad()
             L["total"].backward()
@@ -197,6 +205,11 @@ def _train_fixed_steps(kind, model, dl, opt, steps, mcfg, phys, use_physics, wts
             opt.step()
             sched.step()
             step += 1
+            if mcfg.get("time_steps", True):
+                sync()
+                t_now = time.perf_counter()
+                step_times.append(t_now - t_prev)          # includes the batch fetch of this step
+                t_prev = t_now
             for k, v in L.items():
                 agg[k] = agg.get(k, 0.0) + float(v)
             n_agg += 1
@@ -213,6 +226,15 @@ def _train_fixed_steps(kind, model, dl, opt, steps, mcfg, phys, use_physics, wts
                 history.append({"step": step, "monitor": m})
             if step >= steps:
                 break
+    sync()
+    st = np.asarray(step_times[100:] if len(step_times) > 100 else step_times)
+    model._train_stats = {
+        "train_seconds": (time.perf_counter() - t_first) if t_first is not None else float("nan"),
+        "s_per_step_median": float(np.median(st)) if len(st) else float("nan"),
+        "peak_mem_MB": (torch.cuda.max_memory_allocated() / 2 ** 20) if cuda else float("nan"),
+        "gpu": torch.cuda.get_device_name(0) if cuda else "cpu",
+        "final_train_loss": next((r["train_total"] for r in reversed(history) if "train_total" in r), float("nan")),
+        "steps": step}
     torch.save({"kind": kind, "state_dict": model.state_dict(), "mcfg": mcfg,
                 "y_scaler": ys.state_dict(), "u_scaler": us.state_dict(),
                 "cols": list(videos[0].cols), "target_cols": targets, "step": step}, ckpt)
@@ -291,6 +313,8 @@ def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out
         history = _train_fixed_steps(kind, model, dl, opt, fixed, mcfg, phys, use_physics, wts_t, log,
                                      monitor, ckpt, ys, us, targets, videos)
         epochs, best = 0, float("nan")                    # the epoch loop below is skipped
+        if len(ds[VAL]):                                  # held-out loss of the last-step weights (reported, not used here)
+            model._val_loss_last = float(evaluate_loss(model, dlv, mcfg, phys, use_physics, wts_t)["data"])
     for ep in range(epochs):
         model.train()
         t0, agg = time.time(), {}
@@ -322,6 +346,8 @@ def train_model(kind: str, videos: List[VideoSeries], mcfg: Dict, seed: int, out
     state = torch.load(ckpt, map_location=dev)
     model.load_state_dict(state["state_dict"])
     result = {"kind": kind, "seed": seed, "best_val": best,
+              "val_loss_last": getattr(model, "_val_loss_last", float("nan")),
+              "train_stats": getattr(model, "_train_stats", None),
               "epochs": (fixed * 1.0 / max(len(dl), 1)) if fixed else len(history),
               "physics": bool(use_physics), "pendant_frac": pend, "target_cols": targets,
               "val_empty": bool(val_empty),

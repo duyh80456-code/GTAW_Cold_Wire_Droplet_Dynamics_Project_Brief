@@ -143,7 +143,16 @@ experiments:
                 lin_lti_rob: 9, v0_lti_rob: 9, loco_lin_lti_rob: 9,
                 lstm_rob: 6, gru_rob: 6, loco_lstm: 5, loco_gru: 5,
                 tune_lstm_lr1e3_s800: 3, tune_lstm_lr1e3_s3000: 10, tune_lstm_lr3e3_s800: 3, tune_lstm_lr3e3_s3000: 10, tune_gru_lr1e3_s800: 3, tune_gru_lr1e3_s3000: 10, tune_gru_lr3e3_s800: 3, tune_gru_lr3e3_s3000: 10, tune_lin_s3000: 25,
-                lstm_t_rob: 12, gru_t_rob: 12, loco_lstm_t: 10, loco_gru_t: 10}
+                lstm_t_rob: 12, gru_t_rob: 12, loco_lstm_t: 10, loco_gru_t: 10,
+                g_lin_lti_3e4_s800: 7, g_lin_lti_3e4_s3000: 25, g_lin_lti_1e3_s800: 7, g_lin_lti_1e3_s3000: 25,
+                g_lin_lti_3e3_s800: 7, g_lin_lti_3e3_s3000: 25, g_v0_lti_3e4_s800: 7, g_v0_lti_3e4_s3000: 24,
+                g_v0_lti_1e3_s800: 7, g_v0_lti_1e3_s3000: 24, g_v0_lti_3e3_s800: 7, g_v0_lti_3e3_s3000: 24,
+                g_linbranch_3e4_s800: 7, g_linbranch_3e4_s3000: 25, g_linbranch_1e3_s800: 7, g_linbranch_1e3_s3000: 25,
+                g_linbranch_3e3_s800: 7, g_linbranch_3e3_s3000: 25, g_transformer_3e4_s800: 4, g_transformer_3e4_s3000: 14,
+                g_transformer_1e3_s800: 4, g_transformer_1e3_s3000: 14, g_transformer_3e3_s800: 4, g_transformer_3e3_s3000: 14,
+                g_lstm_3e4_s800: 3, g_lstm_3e4_s3000: 10, g_lstm_1e3_s800: 3, g_lstm_1e3_s3000: 10,
+                g_lstm_3e3_s800: 3, g_lstm_3e3_s3000: 10, g_gru_3e4_s800: 3, g_gru_3e4_s3000: 10,
+                g_gru_1e3_s800: 3, g_gru_1e3_s3000: 10, g_gru_3e3_s800: 3, g_gru_3e3_s3000: 10}
   list:
     v0:           {}                                    # SSM V0 re-run in this pipeline (reference)
     residual:     {mode: residual}                      # B1: forecast = ridge + SSM(residual)
@@ -206,6 +215,44 @@ experiments:
     gru_t_rob:       {kind: gru, model: {lr: 3.0e-3, fixed_steps: 3000}, robust: true, noise_test: [0.1, 0.2, 0.3, 0.5]}
     loco_lstm_t:     {protocol: leave_one_cycle, kind: lstm, model: {lr: 3.0e-3, fixed_steps: 3000}}
     loco_gru_t:      {protocol: leave_one_cycle, kind: gru, model: {lr: 3.0e-3, fixed_steps: 3000}}
+    # T35 grid: every model on lr {3e-4, 1e-3, 3e-3} x steps {800, 3000}; one training cycle of
+    # the draw held out as validation (selection criterion 1), test scored for reporting only
+    g_lin_lti_3e4_s800: {validation: true, model: {linear_branch: 100, selective: lti, lr: 3.0e-4, fixed_steps: 800}}
+    g_lin_lti_3e4_s3000: {validation: true, model: {linear_branch: 100, selective: lti, lr: 3.0e-4, fixed_steps: 3000}}
+    g_lin_lti_1e3_s800: {validation: true, model: {linear_branch: 100, selective: lti, lr: 1.0e-3, fixed_steps: 800}}
+    g_lin_lti_1e3_s3000: {validation: true, model: {linear_branch: 100, selective: lti, lr: 1.0e-3, fixed_steps: 3000}}
+    g_lin_lti_3e3_s800: {validation: true, model: {linear_branch: 100, selective: lti, lr: 3.0e-3, fixed_steps: 800}}
+    g_lin_lti_3e3_s3000: {validation: true, model: {linear_branch: 100, selective: lti, lr: 3.0e-3, fixed_steps: 3000}}
+    g_v0_lti_3e4_s800: {validation: true, model: {selective: lti, lr: 3.0e-4, fixed_steps: 800}}
+    g_v0_lti_3e4_s3000: {validation: true, model: {selective: lti, lr: 3.0e-4, fixed_steps: 3000}}
+    g_v0_lti_1e3_s800: {validation: true, model: {selective: lti, lr: 1.0e-3, fixed_steps: 800}}
+    g_v0_lti_1e3_s3000: {validation: true, model: {selective: lti, lr: 1.0e-3, fixed_steps: 3000}}
+    g_v0_lti_3e3_s800: {validation: true, model: {selective: lti, lr: 3.0e-3, fixed_steps: 800}}
+    g_v0_lti_3e3_s3000: {validation: true, model: {selective: lti, lr: 3.0e-3, fixed_steps: 3000}}
+    g_linbranch_3e4_s800: {validation: true, model: {linear_branch: 100, lr: 3.0e-4, fixed_steps: 800}}
+    g_linbranch_3e4_s3000: {validation: true, model: {linear_branch: 100, lr: 3.0e-4, fixed_steps: 3000}}
+    g_linbranch_1e3_s800: {validation: true, model: {linear_branch: 100, lr: 1.0e-3, fixed_steps: 800}}
+    g_linbranch_1e3_s3000: {validation: true, model: {linear_branch: 100, lr: 1.0e-3, fixed_steps: 3000}}
+    g_linbranch_3e3_s800: {validation: true, model: {linear_branch: 100, lr: 3.0e-3, fixed_steps: 800}}
+    g_linbranch_3e3_s3000: {validation: true, model: {linear_branch: 100, lr: 3.0e-3, fixed_steps: 3000}}
+    g_transformer_3e4_s800: {kind: transformer, validation: true, model: {lr: 3.0e-4, fixed_steps: 800}}
+    g_transformer_3e4_s3000: {kind: transformer, validation: true, model: {lr: 3.0e-4, fixed_steps: 3000}}
+    g_transformer_1e3_s800: {kind: transformer, validation: true, model: {lr: 1.0e-3, fixed_steps: 800}}
+    g_transformer_1e3_s3000: {kind: transformer, validation: true, model: {lr: 1.0e-3, fixed_steps: 3000}}
+    g_transformer_3e3_s800: {kind: transformer, validation: true, model: {lr: 3.0e-3, fixed_steps: 800}}
+    g_transformer_3e3_s3000: {kind: transformer, validation: true, model: {lr: 3.0e-3, fixed_steps: 3000}}
+    g_lstm_3e4_s800: {kind: lstm, validation: true, model: {lr: 3.0e-4, fixed_steps: 800}}
+    g_lstm_3e4_s3000: {kind: lstm, validation: true, model: {lr: 3.0e-4, fixed_steps: 3000}}
+    g_lstm_1e3_s800: {kind: lstm, validation: true, model: {lr: 1.0e-3, fixed_steps: 800}}
+    g_lstm_1e3_s3000: {kind: lstm, validation: true, model: {lr: 1.0e-3, fixed_steps: 3000}}
+    g_lstm_3e3_s800: {kind: lstm, validation: true, model: {lr: 3.0e-3, fixed_steps: 800}}
+    g_lstm_3e3_s3000: {kind: lstm, validation: true, model: {lr: 3.0e-3, fixed_steps: 3000}}
+    g_gru_3e4_s800: {kind: gru, validation: true, model: {lr: 3.0e-4, fixed_steps: 800}}
+    g_gru_3e4_s3000: {kind: gru, validation: true, model: {lr: 3.0e-4, fixed_steps: 3000}}
+    g_gru_1e3_s800: {kind: gru, validation: true, model: {lr: 1.0e-3, fixed_steps: 800}}
+    g_gru_1e3_s3000: {kind: gru, validation: true, model: {lr: 1.0e-3, fixed_steps: 3000}}
+    g_gru_3e3_s800: {kind: gru, validation: true, model: {lr: 3.0e-3, fixed_steps: 800}}
+    g_gru_3e3_s3000: {kind: gru, validation: true, model: {lr: 3.0e-3, fixed_steps: 3000}}
     # ---- leave-one-cycle-out (A1, B1) and leave-one-recording-out (A3)
     loco_linbranch:  {protocol: leave_one_cycle, model: {linear_branch: 100}}
     loco_v0:         {protocol: leave_one_cycle}

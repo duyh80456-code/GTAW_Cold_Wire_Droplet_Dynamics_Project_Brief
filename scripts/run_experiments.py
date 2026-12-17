@@ -143,7 +143,8 @@ def build_run(cfg, ex, lc, e, job, cond, tables):
     """(videos, train stems, test stems) of one job."""
     p = e.get("protocol", "folds")
     if p == "folds":
-        split = LC.run_split(lc["folds"], int(job["fold"]), job["r"], int(e.get("k", ex["k"])), False)
+        split = LC.run_split(lc["folds"], int(job["fold"]), job["r"], int(e.get("k", ex["k"])),
+                             bool(e.get("validation", False)))   # True: 1 training cycle held out (VAL)
     elif p == "leave_one_cycle":
         split = {s: (LC.TEST if s == "pk12_" + str(job["fold"]) else LC.TRAIN) for s in tables}
     elif p == "leave_one_recording":
@@ -487,7 +488,9 @@ def run_job(cfg, ex, lc, job, d, root, log, npz):
             "fixed_steps": res.get("fixed_steps", 0), "epochs": res["epochs"],
             "ridge_N": N, "ridge_edge": sorted(k for k, x in bank.info.items() if x["alpha_on_grid_edge"]),
             "test_entries": int(is_test.sum()), "device": res["device"], "seed": job["r"],
-            "ridge_seconds": ridge_sec, "ssm_seconds": ssm_sec}
+            "ridge_seconds": ridge_sec, "ssm_seconds": ssm_sec,
+            "val_loss": res.get("val_loss_last"), "val_cycles": sorted(v.name for v in vids if (v.split == LC.VAL).any()),
+            "train_stats": res.get("train_stats")}
 
 
 def worker(cfg, args):

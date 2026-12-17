@@ -979,6 +979,10 @@ def test_fixed_steps_training_keeps_the_last_step(synthetic_videos, tmp_path):
     assert [h["step"] for h in res["history"] if "train_total" in h] == [2, 4, 6]
     assert res["history"][-2]["lr"] == pytest.approx(0.0, abs=1e-12)          # cosine to 0 at step 6
     assert res["checkpoint_selected_on"].startswith("last step")
+    st = res["train_stats"]
+    assert st["steps"] == 6 and st["train_seconds"] > 0 and st["s_per_step_median"] > 0
+    assert st["final_train_loss"] == res["history"][-2]["train_total"]
+    assert np.isfinite(res["val_loss_last"]) == any((v.split == 1).any() for v in vids)
     saved = torch.load(res["checkpoint"], map_location="cpu")["state_dict"]
     for k, v in r["model"].state_dict().items():
         assert torch.equal(v.cpu(), saved[k])
