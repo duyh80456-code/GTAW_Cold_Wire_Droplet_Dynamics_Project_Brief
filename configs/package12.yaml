@@ -142,7 +142,8 @@ experiments:
                 v0_probe: 10, linbranch_probe: 10, transformer_probe: 8, lin_small: 4,
                 lin_lti_rob: 9, v0_lti_rob: 9, loco_lin_lti_rob: 9,
                 lstm_rob: 6, gru_rob: 6, loco_lstm: 5, loco_gru: 5,
-                tune_lstm_lr1e3_s800: 3, tune_lstm_lr1e3_s3000: 10, tune_lstm_lr3e3_s800: 3, tune_lstm_lr3e3_s3000: 10, tune_gru_lr1e3_s800: 3, tune_gru_lr1e3_s3000: 10, tune_gru_lr3e3_s800: 3, tune_gru_lr3e3_s3000: 10, tune_lin_s3000: 25}
+                tune_lstm_lr1e3_s800: 3, tune_lstm_lr1e3_s3000: 10, tune_lstm_lr3e3_s800: 3, tune_lstm_lr3e3_s3000: 10, tune_gru_lr1e3_s800: 3, tune_gru_lr1e3_s3000: 10, tune_gru_lr3e3_s800: 3, tune_gru_lr3e3_s3000: 10, tune_lin_s3000: 25,
+                lstm_t_rob: 12, gru_t_rob: 12, loco_lstm_t: 10, loco_gru_t: 10}
   list:
     v0:           {}                                    # SSM V0 re-run in this pipeline (reference)
     residual:     {mode: residual}                      # B1: forecast = ridge + SSM(residual)
@@ -200,6 +201,11 @@ experiments:
     tune_gru_lr3e3_s800: {kind: gru, model: {lr: 3.0e-3, fixed_steps: 800}}
     tune_gru_lr3e3_s3000: {kind: gru, model: {lr: 3.0e-3, fixed_steps: 3000}}
     tune_lin_s3000: {model: {linear_branch: 100, fixed_steps: 3000}}   # SSM with the longer budget too
+    # tuned recurrent baselines (selected by the lowest final training loss: lr 3e-3, 3000 steps)
+    lstm_t_rob:      {kind: lstm, model: {lr: 3.0e-3, fixed_steps: 3000}, robust: true, noise_test: [0.1, 0.2, 0.3, 0.5]}
+    gru_t_rob:       {kind: gru, model: {lr: 3.0e-3, fixed_steps: 3000}, robust: true, noise_test: [0.1, 0.2, 0.3, 0.5]}
+    loco_lstm_t:     {protocol: leave_one_cycle, kind: lstm, model: {lr: 3.0e-3, fixed_steps: 3000}}
+    loco_gru_t:      {protocol: leave_one_cycle, kind: gru, model: {lr: 3.0e-3, fixed_steps: 3000}}
     # ---- leave-one-cycle-out (A1, B1) and leave-one-recording-out (A3)
     loco_linbranch:  {protocol: leave_one_cycle, model: {linear_branch: 100}}
     loco_v0:         {protocol: leave_one_cycle}
