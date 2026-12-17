@@ -210,7 +210,7 @@ def test_mass_loss_is_near_zero_on_ground_truth(synthetic_videos):
     assert truth < 0.05 and noisy > 5 * truth
 
 
-@pytest.mark.parametrize("kind", ["ssm", "lstm", "pinn", "transformer"])
+@pytest.mark.parametrize("kind", ["ssm", "lstm", "gru", "pinn", "transformer"])
 def test_training_runs_and_scores(synthetic_videos, tmp_path, kind):
     _, vids = synthetic_videos
     r = train_model(kind, vids, MCFG, seed=0, out_dir=tmp_path, log=lambda *a: None)

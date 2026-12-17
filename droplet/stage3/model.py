@@ -346,14 +346,15 @@ class PhysicsSSM(nn.Module):
 
 # -------------------------------------------------------------------------- reference models
 class LSTMModel(nn.Module):
-    """LSTM reference (Liang et al. [2]) with the same inputs, heads and losses."""
+    """LSTM reference (Liang et al. [2]) with the same inputs, heads and losses.
+    cell="gru": the same model with a GRU (kind "gru")."""
 
     def __init__(self, n_desc, n_ctrl, horizons, quantiles, d_model: int = 128, n_layers: int = 2,
-                 dropout: float = 0.0):
+                 dropout: float = 0.0, cell: str = "lstm"):
         super().__init__()
         self.inp = nn.Linear(2 * n_desc + n_ctrl, d_model)
         # model.dropout: between the LSTM layers and after the last one (none when 0)
-        self.rnn = nn.LSTM(d_model, d_model, num_layers=n_layers, batch_first=True,
+        self.rnn = (nn.GRU if cell == "gru" else nn.LSTM)(d_model, d_model, num_layers=n_layers, batch_first=True,
                            dropout=dropout if n_layers > 1 else 0.0)
         self.heads = Heads(d_model, n_desc, horizons, quantiles)
         self.drop = nn.Dropout(dropout) if dropout > 0 else None
@@ -437,6 +438,8 @@ def build_model(kind: str, n_desc: int, n_ctrl: int, mcfg: Dict) -> nn.Module:
         raise ValueError("model.selective / control_in_delta are options of the SSM (kind 'ssm') only")
     if kind == "lstm":
         return LSTMModel(n_desc, n_ctrl, hz, qs, mcfg.get("d_model", 128), dropout=float(o["dropout"]))
+    if kind == "gru":
+        return LSTMModel(n_desc, n_ctrl, hz, qs, mcfg.get("d_model", 128), dropout=float(o["dropout"]), cell="gru")
     if kind == "pinn":
         return PINNMLP(n_desc, n_ctrl, hz, qs)
     if kind == "transformer":
