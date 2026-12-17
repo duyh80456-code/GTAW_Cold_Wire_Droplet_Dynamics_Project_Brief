@@ -141,7 +141,8 @@ experiments:
                 linbranch_rob2: 8, v0_rob2: 8, noise_rob2: 8, transformer_rob2: 7,
                 v0_probe: 10, linbranch_probe: 10, transformer_probe: 8, lin_small: 4,
                 lin_lti_rob: 9, v0_lti_rob: 9, loco_lin_lti_rob: 9,
-                lstm_rob: 6, gru_rob: 6, loco_lstm: 5, loco_gru: 5}
+                lstm_rob: 6, gru_rob: 6, loco_lstm: 5, loco_gru: 5,
+                tune_lstm_lr1e3_s800: 3, tune_lstm_lr1e3_s3000: 10, tune_lstm_lr3e3_s800: 3, tune_lstm_lr3e3_s3000: 10, tune_gru_lr1e3_s800: 3, tune_gru_lr1e3_s3000: 10, tune_gru_lr3e3_s800: 3, tune_gru_lr3e3_s3000: 10, tune_lin_s3000: 25}
   list:
     v0:           {}                                    # SSM V0 re-run in this pipeline (reference)
     residual:     {mode: residual}                      # B1: forecast = ridge + SSM(residual)
@@ -189,6 +190,16 @@ experiments:
     gru_rob:         {kind: gru, robust: true, noise_test: [0.1, 0.2, 0.3, 0.5]}
     loco_lstm:       {protocol: leave_one_cycle, kind: lstm}
     loco_gru:        {protocol: leave_one_cycle, kind: gru}
+    # tuning of the recurrent baselines (4-fold; selection by the final training loss, test not used)
+    tune_lstm_lr1e3_s800: {kind: lstm, model: {lr: 1.0e-3, fixed_steps: 800}}
+    tune_lstm_lr1e3_s3000: {kind: lstm, model: {lr: 1.0e-3, fixed_steps: 3000}}
+    tune_lstm_lr3e3_s800: {kind: lstm, model: {lr: 3.0e-3, fixed_steps: 800}}
+    tune_lstm_lr3e3_s3000: {kind: lstm, model: {lr: 3.0e-3, fixed_steps: 3000}}
+    tune_gru_lr1e3_s800: {kind: gru, model: {lr: 1.0e-3, fixed_steps: 800}}
+    tune_gru_lr1e3_s3000: {kind: gru, model: {lr: 1.0e-3, fixed_steps: 3000}}
+    tune_gru_lr3e3_s800: {kind: gru, model: {lr: 3.0e-3, fixed_steps: 800}}
+    tune_gru_lr3e3_s3000: {kind: gru, model: {lr: 3.0e-3, fixed_steps: 3000}}
+    tune_lin_s3000: {model: {linear_branch: 100, fixed_steps: 3000}}   # SSM with the longer budget too
     # ---- leave-one-cycle-out (A1, B1) and leave-one-recording-out (A3)
     loco_linbranch:  {protocol: leave_one_cycle, model: {linear_branch: 100}}
     loco_v0:         {protocol: leave_one_cycle}
