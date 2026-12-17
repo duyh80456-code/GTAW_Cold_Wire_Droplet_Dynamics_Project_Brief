@@ -153,7 +153,8 @@ experiments:
                 g_lstm_3e4_s800: 3, g_lstm_3e4_s3000: 10, g_lstm_1e3_s800: 3, g_lstm_1e3_s3000: 10,
                 g_lstm_3e3_s800: 3, g_lstm_3e3_s3000: 10, g_gru_3e4_s800: 3, g_gru_3e4_s3000: 10,
                 g_gru_1e3_s800: 3, g_gru_1e3_s3000: 10, g_gru_3e3_s800: 3, g_gru_3e3_s3000: 10,
-                loro_lin_lti: 7, loro_v0_lti: 7, loro_lstm_t: 10, loro_gru_t: 10, loro_transformer: 4}
+                loro_lin_lti: 7, loro_v0_lti: 7, loro_lstm_t: 10, loro_gru_t: 10, loro_transformer: 4,
+                loco_sel_lin_lti: 7, loco_sel_v0_lti: 25, loco_sel_linbranch: 7, loco_sel_transformer: 5, loco_sel_lstm: 2, loco_sel_gru: 2}
   list:
     v0:           {}                                    # SSM V0 re-run in this pipeline (reference)
     residual:     {mode: residual}                      # B1: forecast = ridge + SSM(residual)
@@ -272,6 +273,13 @@ experiments:
     loro_lstm_t:     {protocol: leave_one_recording, kind: lstm, model: {lr: 3.0e-3, fixed_steps: 3000}}
     loro_gru_t:      {protocol: leave_one_recording, kind: gru, model: {lr: 3.0e-3, fixed_steps: 3000}}
     loro_transformer: {protocol: leave_one_recording, kind: transformer}
+    # T35 A3: LOCO at the configuration selected by rule 1 (lowest validation loss on the held-out training cycle)
+    loco_sel_lin_lti:   {protocol: leave_one_cycle, model: {linear_branch: 100, selective: lti, lr: 1.0e-3, fixed_steps: 800}}
+    loco_sel_v0_lti:    {protocol: leave_one_cycle, model: {selective: lti, lr: 3.0e-3, fixed_steps: 3000}}
+    loco_sel_linbranch: {protocol: leave_one_cycle, model: {linear_branch: 100, lr: 1.0e-3, fixed_steps: 800}}
+    loco_sel_transformer: {protocol: leave_one_cycle, kind: transformer, model: {lr: 1.0e-3, fixed_steps: 3000}}
+    loco_sel_lstm:      {protocol: leave_one_cycle, kind: lstm, model: {lr: 3.0e-3, fixed_steps: 800}}
+    loco_sel_gru:       {protocol: leave_one_cycle, kind: gru, model: {lr: 1.0e-3, fixed_steps: 800}}
     hist300:      {model: {history: 300}, ridge_N: 300}
     hist600:      {model: {history: 600}, ridge_N: 600}
     V1:           {ablation_step: V1}                   # B7: ablation steps with the fixed rule
