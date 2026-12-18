@@ -155,7 +155,7 @@ experiments:
                 g_gru_1e3_s800: 3, g_gru_1e3_s3000: 10, g_gru_3e3_s800: 3, g_gru_3e3_s3000: 10,
                 loro_lin_lti: 7, loro_v0_lti: 7, loro_lstm_t: 10, loro_gru_t: 10, loro_transformer: 4,
                 loco_sel_lin_lti: 7, loco_sel_v0_lti: 25, loco_sel_linbranch: 7, loco_sel_transformer: 5, loco_sel_lstm: 2, loco_sel_gru: 2,
-                w_lin_lti_L25: 2, w_lin_lti_L50: 2, w_lin_lti_L100: 5, w_lin_lti_L150: 7, w_lin_lti_L300: 14,
+                w_lin_lti_L600_ga: 35, w_v0_lti_L600_ga: 120, w_lin_lti_L25: 2, w_lin_lti_L50: 2, w_lin_lti_L100: 5, w_lin_lti_L150: 7, w_lin_lti_L300: 14,
                 w_lin_lti_L600: 28, wl_lin_lti_L50: 2, wl_lin_lti_L300: 14, w_v0_lti_L25: 8, w_v0_lti_L50: 8,
                 w_v0_lti_L100: 17, w_v0_lti_L150: 25, w_v0_lti_L300: 50, w_v0_lti_L600: 100, wl_v0_lti_L50: 8,
                 wl_v0_lti_L300: 50, w_transformer_L25: 1, w_transformer_L50: 1, w_transformer_L100: 3, w_transformer_L150: 4,
@@ -296,6 +296,7 @@ experiments:
     w_lin_lti_L150: {ridge_N: 150, model: {linear_branch: 100, selective: lti, history: 150, lr: 1.0e-3, fixed_steps: 800}, probe: [recurrent]}
     w_lin_lti_L300: {ridge_N: 300, model: {linear_branch: 100, selective: lti, history: 300, lr: 1.0e-3, fixed_steps: 800}}
     w_lin_lti_L600: {ridge_N: 600, model: {linear_branch: 100, selective: lti, history: 600, lr: 1.0e-3, fixed_steps: 800}}
+    w_lin_lti_L600_ga: {ridge_N: 600, model: {linear_branch: 100, selective: lti, history: 600, grad_accum: 2, lr: 1.0e-3, fixed_steps: 800}}   # = w_*_L600 in 2 micro-batches (GPU memory)
     wl_lin_lti_L50: {protocol: leave_one_cycle, ridge_N: 50, model: {linear_branch: 50, selective: lti, history: 50, lr: 1.0e-3, fixed_steps: 800}}
     wl_lin_lti_L300: {protocol: leave_one_cycle, ridge_N: 300, model: {linear_branch: 100, selective: lti, history: 300, lr: 1.0e-3, fixed_steps: 800}}
     w_v0_lti_L25: {ridge_N: 25, model: {selective: lti, history: 25, supervised_steps: 25, lr: 3.0e-3, fixed_steps: 3000}}
@@ -304,6 +305,7 @@ experiments:
     w_v0_lti_L150: {ridge_N: 150, model: {selective: lti, history: 150, lr: 3.0e-3, fixed_steps: 3000}}
     w_v0_lti_L300: {ridge_N: 300, model: {selective: lti, history: 300, lr: 3.0e-3, fixed_steps: 3000}}
     w_v0_lti_L600: {ridge_N: 600, model: {selective: lti, history: 600, lr: 3.0e-3, fixed_steps: 3000}}
+    w_v0_lti_L600_ga: {ridge_N: 600, model: {selective: lti, history: 600, grad_accum: 2, lr: 3.0e-3, fixed_steps: 3000}}   # = w_*_L600 in 2 micro-batches (GPU memory)
     wl_v0_lti_L50: {protocol: leave_one_cycle, ridge_N: 50, model: {selective: lti, history: 50, lr: 3.0e-3, fixed_steps: 3000}}
     wl_v0_lti_L300: {protocol: leave_one_cycle, ridge_N: 300, model: {selective: lti, history: 300, lr: 3.0e-3, fixed_steps: 3000}}
     w_transformer_L25: {kind: transformer, ridge_N: 25, model: {history: 25, supervised_steps: 25, lr: 1.0e-3, fixed_steps: 3000}}

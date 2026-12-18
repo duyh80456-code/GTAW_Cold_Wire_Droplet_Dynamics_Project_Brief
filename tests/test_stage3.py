@@ -1118,3 +1118,13 @@ def test_selective_variants_differ_in_parameters():
     assert not hasattr(base.blocks[0].mixer, "delta_c")
     with pytest.raises(ValueError):
         build_model("transformer", 3, 2, {**_SSM_CFG, "selective": "lti"})
+
+
+def test_grad_accum_matches_full_batch(synthetic_videos, tmp_path):
+    """model.grad_accum splits each batch into micro-batches; the trained weights stay close."""
+    _, vids = synthetic_videos
+    cfg = {**MCFG, "fixed_steps": 3, "log_every": 1, "batch_size": 8}
+    a = train_model("ssm", vids, cfg, seed=0, out_dir=tmp_path / "a", log=lambda *x: None)["model"]
+    b = train_model("ssm", vids, {**cfg, "grad_accum": 2}, seed=0, out_dir=tmp_path / "b", log=lambda *x: None)["model"]
+    for (k, x), y in zip(a.state_dict().items(), b.state_dict().values()):
+        assert torch.allclose(x.float(), y.float(), atol=5e-3), k

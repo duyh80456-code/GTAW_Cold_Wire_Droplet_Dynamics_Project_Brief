@@ -198,9 +198,21 @@ def _train_fixed_steps(kind, model, dl, opt, steps, mcfg, phys, use_physics, wts
             if t_first is None:
                 sync()
                 t_first = t_prev = time.perf_counter()
-            _, L = _step_losses(model, b, mcfg, phys, use_physics, wts_t)
+            acc = int(mcfg.get("grad_accum") or 1)       # >1: same batch in `acc` micro-batches (GPU memory)
             opt.zero_grad()
-            L["total"].backward()
+            if acc > 1:
+                n = len(next(iter(b.values())))
+                parts = [{k: v[i::acc] for k, v in b.items()} for i in range(acc)]
+                L = {}
+                for pb in parts:
+                    _, Lp = _step_losses(model, pb, mcfg, phys, use_physics, wts_t)
+                    w = len(next(iter(pb.values()))) / n
+                    (Lp["total"] * w).backward()
+                    for k, v in Lp.items():
+                        L[k] = L.get(k, 0.0) + float(v) * w
+            else:
+                _, L = _step_losses(model, b, mcfg, phys, use_physics, wts_t)
+                L["total"].backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             sched.step()
