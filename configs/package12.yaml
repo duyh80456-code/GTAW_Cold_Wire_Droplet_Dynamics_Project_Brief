@@ -155,6 +155,8 @@ experiments:
                 g_gru_1e3_s800: 3, g_gru_1e3_s3000: 10, g_gru_3e3_s800: 3, g_gru_3e3_s3000: 10,
                 loro_lin_lti: 7, loro_v0_lti: 7, loro_lstm_t: 10, loro_gru_t: 10, loro_transformer: 4,
                 loco_sel_lin_lti: 7, loco_sel_v0_lti: 25, loco_sel_linbranch: 7, loco_sel_transformer: 5, loco_sel_lstm: 2, loco_sel_gru: 2,
+                loco_sel_lin_lti_nz: 9, loco_sel_v0_lti_nz: 26, loco_sel_transformer_nz: 6, loco_lstm_t_nz: 5, loco_gru_t_nz: 5,
+                loro_sel_lin_lti: 7, loro_sel_transformer: 5,
                 w_lin_lti_L600_ga: 35, w_v0_lti_L600_ga: 120, w_lin_lti_L25: 2, w_lin_lti_L50: 2, w_lin_lti_L100: 5, w_lin_lti_L150: 7, w_lin_lti_L300: 14,
                 w_lin_lti_L600: 28, wl_lin_lti_L50: 2, wl_lin_lti_L300: 14, w_v0_lti_L25: 8, w_v0_lti_L50: 8,
                 w_v0_lti_L100: 17, w_v0_lti_L150: 25, w_v0_lti_L300: 50, w_v0_lti_L600: 100, wl_v0_lti_L50: 8,
@@ -288,6 +290,15 @@ experiments:
     loco_sel_transformer: {protocol: leave_one_cycle, kind: transformer, model: {lr: 1.0e-3, fixed_steps: 3000}}
     loco_sel_lstm:      {protocol: leave_one_cycle, kind: lstm, model: {lr: 3.0e-3, fixed_steps: 800}}
     loco_sel_gru:       {protocol: leave_one_cycle, kind: gru, model: {lr: 1.0e-3, fixed_steps: 800}}
+    # T42: tuned LOCO models + test-time noise (same seeds = same weights as loco_sel_* / loco_*_t)
+    loco_sel_lin_lti_nz: {protocol: leave_one_cycle, model: {linear_branch: 100, selective: lti, lr: 1.0e-3, fixed_steps: 800}, robust: true, noise_by_cycle: true, noise_test: [0.1, 0.2, 0.3, 0.5]}
+    loco_sel_v0_lti_nz: {protocol: leave_one_cycle, model: {selective: lti, lr: 3.0e-3, fixed_steps: 3000}, robust: true, noise_by_cycle: true, noise_test: [0.1, 0.2, 0.3, 0.5]}
+    loco_sel_transformer_nz: {protocol: leave_one_cycle, kind: transformer, model: {lr: 1.0e-3, fixed_steps: 3000}, robust: true, noise_by_cycle: true, noise_test: [0.1, 0.2, 0.3, 0.5]}
+    loco_lstm_t_nz:  {protocol: leave_one_cycle, kind: lstm, model: {lr: 3.0e-3, fixed_steps: 3000}, robust: true, noise_by_cycle: true, noise_test: [0.1, 0.2, 0.3, 0.5]}
+    loco_gru_t_nz:   {protocol: leave_one_cycle, kind: gru, model: {lr: 3.0e-3, fixed_steps: 3000}, robust: true, noise_by_cycle: true, noise_test: [0.1, 0.2, 0.3, 0.5]}
+    # T37: leave-one-recording-out at the T35-selected configurations
+    loro_sel_lin_lti: {protocol: leave_one_recording, model: {linear_branch: 100, selective: lti, lr: 1.0e-3, fixed_steps: 800}}
+    loro_sel_transformer: {protocol: leave_one_recording, kind: transformer, model: {lr: 1.0e-3, fixed_steps: 3000}}
     # T39 window-length sweep at the T35-selected schedules; ridge_N = L; linear branch N = min(100, L);
     # supervised_steps = min(50, L); scored on origins with >= 300 frames of history (builder)
     w_lin_lti_L25: {ridge_N: 25, model: {linear_branch: 25, selective: lti, history: 25, supervised_steps: 25, lr: 1.0e-3, fixed_steps: 800}}

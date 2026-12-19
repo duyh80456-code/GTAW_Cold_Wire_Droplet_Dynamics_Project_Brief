@@ -23,7 +23,8 @@ Experiment keys (all optional):
                     memory          input-gradient sensitivity S(k), k = 0..149, h = 20
                     recurrent       recurrent step() forecasts (full history and reset at t-149)
     robust: true    also save detachment logits / time-to-transfer (aux_<tag>.npz) and, for every
-                    sigma of `noise_test`, forecasts from noisy test inputs (*_n<sigma>.npz)
+                    sigma of `noise_test`, forecasts from noisy test inputs (*_n<sigma>.npz);
+                    noise_by_cycle: true = independent noise seed per (cycle, draw)
 
     python scripts/run_experiments.py plan --out /kaggle/working/exp        # all jobs, 28 queues
     CUDA_VISIBLE_DEVICES=0 python scripts/run_experiments.py worker --queue 2 --out ...
@@ -38,6 +39,7 @@ import importlib
 import json
 import os
 import time
+import zlib
 import traceback
 from pathlib import Path
 
@@ -301,6 +303,8 @@ def robust_extras(e, job, root, model, by, test, series, bank, ys, us, mcfg, H, 
         noisy = {}
         for s in test:
             v = by[s]
+            if e.get("noise_by_cycle"):                      # own realisation per (cycle, draw), same for every sigma / model
+                rng = np.random.default_rng([1000 + int(job["r"]), zlib.crc32(s.encode())])
             sd = np.asarray(ys.std, float)[:v.y.shape[1]]
             noisy[s] = dataclasses.replace(v, y=v.y + float(sig) * sd * rng.standard_normal(v.y.shape))
         preds = {"ssm": {s: forecast_origins(model, noisy[s], ys, us, mcfg, H, Q) for s in test},
